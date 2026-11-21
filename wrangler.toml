@@ -1,0 +1,13 @@
+name = "witty-bot"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+# Your bot's username WITHOUT the @. Placeholder: set the real one locally or deploy with
+#   npx wrangler deploy --var BOT_USERNAME:YourBotUsername
+BOT_USERNAME = "YourBotUsername"
+# Groq model. If this one is retired, pick another from https://console.groq.com/docs/models
+GROQ_MODEL = "openai/gpt-oss-120b"
+
+# Secrets (set with `npx wrangler secret put <NAME>`, never written here):
+#   TELEGRAM_BOT_TOKEN, GROQ_API_KEY, WEBHOOK_SECRET
