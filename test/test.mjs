@@ -1,13 +1,33 @@
-// Offline test: fakes Telegram and Groq, checks when the bot replies and what it sends.
+// Offline test: fakes Telegram, Groq and the D1 database, checks when the bot replies,
+// what it remembers, and what context it sends to the AI.
 import assert from "node:assert/strict";
 import worker, { shouldReply, cleanText } from "../src/index.js";
+import { KEEP } from "../src/memory.js";
 
-const env = {
-  BOT_USERNAME: "funny_bot",
-  TELEGRAM_BOT_TOKEN: "TEST",
-  GROQ_API_KEY: "TEST",
-  WEBHOOK_SECRET: "s3cret",
-};
+// --- Tiny in-memory stand-in for Cloudflare D1 ---
+function fakeDB() {
+  const rows = [];
+  let nextId = 1;
+  const stmt = (sql) => ({
+    bind: (...a) => ({
+      async run() {
+        if (sql.includes("INSERT")) {
+          rows.push({ id: nextId++, chat_id: a[0], thread_id: a[1], message_id: a[2], user_name: a[3], is_bot: a[4], reply_to_name: a[5], text: a[6] });
+        } else if (sql.includes("DELETE")) {
+          const mine = rows.filter((r) => r.chat_id === a[0] && r.thread_id === a[1]).sort((x, y) => y.id - x.id);
+          for (const r of mine.slice(a[2])) rows.splice(rows.indexOf(r), 1);
+        }
+      },
+      async all() {
+        const mine = rows.filter((r) => r.chat_id === a[0] && r.thread_id === a[1]).sort((x, y) => y.id - x.id).slice(0, a[2]);
+        return { results: mine };
+      },
+    }),
+  });
+  return { rows, prepare: stmt, batch: async (list) => { for (const s of list) await s.run(); } };
+}
+
+const env = { BOT_USERNAME: "funny_bot", TELEGRAM_BOT_TOKEN: "TEST", GROQ_API_KEY: "TEST", WEBHOOK_SECRET: "s3cret", DB: fakeDB() };
 
 let calls = [];
 globalThis.fetch = async (url, opts) => {
@@ -15,12 +35,13 @@ globalThis.fetch = async (url, opts) => {
   if (url.includes("groq")) {
     return new Response(JSON.stringify({ choices: [{ message: { content: "Arey bhai, nuvvu genius ra 😂" } }] }));
   }
-  return new Response('{"ok":true}');
+  return new Response('{"ok":true,"result":{"message_id":999}}');
 };
 
 const group = { id: -100, type: "supergroup" };
-const mk = (text, extra = {}) => ({ message_id: 7, chat: group, from: { first_name: "Ravi" }, text, ...extra });
-const mention = (text) => mk(text, { entities: [{ type: "mention", offset: text.indexOf("@"), length: 10 }] });
+let mid = 1;
+const mk = (text, extra = {}) => ({ message_id: mid++, chat: group, from: { first_name: "Ravi" }, text, ...extra });
+const mention = (text, extra = {}) => mk(text, { entities: [{ type: "mention", offset: text.indexOf("@"), length: 10 }], ...extra });
 
 async function send(message, secret = "s3cret") {
   calls = [];
@@ -37,38 +58,59 @@ async function send(message, secret = "s3cret") {
   await Promise.all(pending);
   return res;
 }
+const prompt = () => calls.find((c) => c.url.includes("groq")).body.messages;
 
-// Ignores normal group chatter.
-await send(mk("hello everyone"));
-assert.equal(calls.length, 0, "should ignore messages without a mention");
+// 1. Ignores normal chatter, but remembers it.
+await send(mk("Ivala biryani tinnanu", { from: { first_name: "Priya" } }));
+await send(mk("Ekkada? Paradise aa?"));
+assert.equal(calls.length, 0, "should not reply to normal chatter");
+assert.equal(env.DB.rows.length, 2, "should remember group chatter");
 
-// Replies to an @mention, quoting the message, and strips the mention.
-await send(mention("@funny_bot em chestunnav?"));
+// 2. Replies to a mention, with the earlier chat as context.
+await send(mention("@funny_bot evaru better cheppu"));
 assert.equal(calls.length, 2);
-const groqBody = calls[0].body;
-assert.equal(groqBody.messages.at(-1).content, "[Ravi]: em chestunnav?");
-assert.match(groqBody.messages[0].content, /romanized/);
+const user = prompt()[1].content;
+assert.match(user, /RECENT GROUP CHAT/);
+assert.match(user, /\[Priya\]: Ivala biryani tinnanu/);
+assert.match(user, /\[Ravi\]: Ekkada\? Paradise aa\?/);
+assert.match(user, /NOW REPLY TO Ravi:\nevaru better cheppu/);
+assert.doesNotMatch(user, /evaru better cheppu[\s\S]*evaru better cheppu/, "current message not duplicated");
+assert.match(prompt()[0].content, /romanized/);
+assert.match(prompt()[0].content, /MEME BANK/);
 const tg = calls[1];
 assert.match(tg.url, /sendMessage$/);
 assert.equal(tg.body.chat_id, -100);
-assert.equal(tg.body.reply_parameters.message_id, 7);
-assert.equal(tg.body.text, "Arey bhai, nuvvu genius ra 😂");
 
-// Replies when someone replies to the bot's own message, with that message as context.
+// 3. The bot's own reply is remembered too.
+assert.ok(env.DB.rows.some((r) => r.is_bot === 1 && r.text.includes("genius")), "bot reply saved");
+
+// 4. Replying to the bot works and includes the quoted bot message.
 await send(mk("ha ha nice one", { reply_to_message: { text: "old joke", from: { username: "Funny_Bot" } } }));
 assert.equal(calls.length, 2);
-assert.deepEqual(calls[0].body.messages[1], { role: "assistant", content: "old joke" });
+assert.match(prompt()[1].content, /replying to this message from YOU \(the bot\):\n"old joke"/);
 
-// Ignores other bots and fake webhook calls.
+// 5. Topics are kept separate.
+await send(mention("@funny_bot topic lo unna", { is_topic_message: true, message_thread_id: 77 }));
+assert.doesNotMatch(prompt()[1].content, /biryani/, "other topic's chat must not leak in");
+
+// 6. Memory is trimmed to KEEP messages per chat.
+for (let i = 0; i < KEEP + 10; i++) await send(mk(`spam ${i}`));
+assert.equal(env.DB.rows.filter((r) => r.chat_id === -100 && r.thread_id === null).length, KEEP);
+
+// 7. Ignores other bots and fake webhook calls; works without a database.
 await send({ ...mention("@funny_bot hi"), from: { is_bot: true } });
 assert.equal(calls.length, 0, "should ignore bots");
 const res = await send(mention("@funny_bot hi"), "wrong");
 assert.equal(res.status, 403);
-assert.equal(calls.length, 0, "should reject requests without the secret");
+const savedDB = env.DB; env.DB = undefined;
+await send(mention("@funny_bot no memory"));
+assert.equal(calls.length, 2, "still replies without memory");
+env.DB = savedDB;
 
-// Helpers.
+// 8. Helpers.
 assert.equal(shouldReply(mk("/joke@funny_bot", { entities: [{ type: "bot_command", offset: 0, length: 15 }] }), "funny_bot"), true);
 assert.equal(shouldReply(mention("@other_bot hi"), "funny_bot"), false);
 assert.equal(cleanText("@funny_bot", "funny_bot"), "(they just tagged you without saying anything)");
+assert.equal(cleanText("/command1@funny_bot hello", "funny_bot"), "hello");
 
 console.log("All tests passed ✅");

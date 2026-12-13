@@ -18,10 +18,12 @@ flowchart LR
 
     subgraph CF["☁️ Cloudflare Workers (free plan)"]
         W["witty-bot Worker<br/>src/index.js"]
-        P["Persona prompt<br/>src/persona.js"]
+        P["Persona + meme bank + examples<br/>src/persona.js, src/examples.js"]
         S[("Secrets<br/>TELEGRAM_BOT_TOKEN<br/>GROQ_API_KEY<br/>WEBHOOK_SECRET")]
+        D[("D1 chat memory<br/>last 40 msgs per chat/topic")]
         P -.-> W
         S -.-> W
+        W <-->|"save every msg /<br/>read last 25"| D
     end
 
     W -->|"chat completion<br/>(persona + message)"| G["Groq API<br/>openai/gpt-oss-120b"]
@@ -38,6 +40,7 @@ sequenceDiagram
     participant M as Group member
     participant T as Telegram
     participant W as Cloudflare Worker
+    participant D as D1 memory
     participant G as Groq (LLM)
 
     M->>T: "em chestunnav ra @YourBot"
@@ -47,12 +50,14 @@ sequenceDiagram
     Note over W: The rest runs in the background (ctx.waitUntil)
     W->>W: Should I reply? (mention / reply-to-bot / DM)
     alt not for the bot
-        W->>W: ignore silently
+        W->>D: save message (keep last 40)
     else for the bot
-        W->>W: Strip @mention, add quoted message as context
-        W->>G: persona + "[Name]: message"
-        G-->>W: "Haha, just chill chesthunnanu... 😎"
+        W->>D: read last 25 messages of this chat/topic
+        W->>D: save this message
+        W->>G: persona + meme bank + examples + recent chat + message
+        G-->>W: reply that fits the conversation
         W->>T: sendMessage (reply to the original, same topic)
+        W->>D: save the bot's own reply
         T->>M: Bot's reply shows up in the group
     end
 ```
@@ -64,7 +69,9 @@ sequenceDiagram
 | **Telegram bot** | The bot's identity (@YourBot). Telegram pushes every group message to our webhook. | @BotFather |
 | **Webhook** | `https://witty-bot.<your-subdomain>.workers.dev/webhook`. Telegram signs each call with a secret header, so nobody else can trigger the bot. | Cloudflare |
 | **Worker** (`src/index.js`) | Decides whether to reply, builds the prompt, calls Groq, sends the reply. Stateless: it stores no messages. | Cloudflare Workers |
-| **Persona** (`src/persona.js`) | The personality: witty, short, Tenglish/Hinglish, friendly teasing only. | This repo |
+| **Persona** (`src/persona.js`) | The personality and rules: read the context first, witty, short, Tenglish/Hinglish, friendly teasing only. | This repo |
+| **Meme bank + examples** (`src/examples.js`) | TFI/Hindi dialogues and meme templates, plus example "perfect replies" that teach the bot its style. **Edit this file to teach it your group's humour.** | This repo |
+| **Chat memory** (`src/memory.js`) | Saves every group text message in Cloudflare D1 and keeps only the last 40 per chat/topic. The last 25 are sent to the AI, so it knows what the group is talking about. | Cloudflare D1 (free) |
 | **LLM** | `openai/gpt-oss-120b` on Groq's free tier (fast, handles romanized Telugu well). | Groq |
 | **Secrets** | Bot token, Groq key and webhook secret, stored encrypted in Cloudflare, **never in this repo**. | `wrangler secret` |
 
@@ -80,7 +87,12 @@ sequenceDiagram
 | Messages from other bots, photos without text | ❌ ignored |
 
 The bot sees all group messages (privacy mode is off) but only *answers* the ones above.
-It doesn't log or store message text.
+
+**Chat memory and privacy:** to understand context, the bot stores the **last 40 text messages per
+chat/topic** (name, text, who replied to whom) in Cloudflare D1. Older messages are deleted
+automatically on every new message. DMs aren't stored. Let the group know the bot keeps this
+short memory. To wipe it:
+`npx.cmd wrangler d1 execute witty-bot-db --remote --command "DELETE FROM messages"`
 
 ---
 
@@ -89,11 +101,15 @@ It doesn't log or store message text.
 ```
 witty-bot/
 ├── src/
-│   ├── index.js      # Worker: webhook, reply rules, Groq call, Telegram reply
-│   └── persona.js    # The bot's personality prompt (edit this to change its humour)
+│   ├── index.js      # Worker: webhook, reply rules, prompt building, Groq call, Telegram reply
+│   ├── memory.js     # Chat memory in Cloudflare D1 (save + read recent messages)
+│   ├── persona.js    # The bot's personality rules
+│   └── examples.js   # ✏️ Meme bank + example replies (edit this to teach it your humour)
+├── migrations/
+│   └── 0001_chat_memory.sql  # D1 table for chat memory
 ├── test/
-│   └── test.mjs      # Offline tests with fake Telegram + Groq
-├── wrangler.toml     # Cloudflare config: bot username, model (no secrets)
+│   └── test.mjs      # Offline tests with fake Telegram + Groq + D1
+├── wrangler.toml     # Cloudflare config: bot username, model, D1 binding (no secrets)
 ├── package.json
 └── README.md
 ```
@@ -130,14 +146,23 @@ In `wrangler.toml`, set `GROQ_MODEL`. Keep your real bot username out of git: ei
 (without the `@`) in a local, uncommitted copy, or pass it at deploy time:
 `npx.cmd wrangler deploy --var BOT_USERNAME:YourBotUsername`.
 
-### 4. Secrets (stored in Cloudflare, never committed)
+### 4. Chat memory database (free)
+```powershell
+npx.cmd wrangler d1 create witty-bot-db
+```
+Copy the printed `database_id` into the `[[d1_databases]]` block in `wrangler.toml`, then run:
+```powershell
+npx.cmd wrangler d1 migrations apply witty-bot-db --remote
+```
+
+### 5. Secrets (stored in Cloudflare, never committed)
 ```powershell
 npx.cmd wrangler secret put TELEGRAM_BOT_TOKEN
 npx.cmd wrangler secret put GROQ_API_KEY
 npx.cmd wrangler secret put WEBHOOK_SECRET   # any long random letters+digits
 ```
 
-### 5. Deploy and connect Telegram
+### 6. Deploy and connect Telegram
 ```powershell
 npx.cmd wrangler deploy --var BOT_USERNAME:YourBotUsername
 ```
@@ -147,7 +172,7 @@ https://witty-bot.<your-subdomain>.workers.dev/setup?key=<WEBHOOK_SECRET>
 ```
 You should see `{"ok":true,"result":true,"description":"Webhook was set"}`.
 
-### 6. Test
+### 7. Test
 Add the bot to the group and send `em chestunnav ra @YourBot`.
 
 ---
@@ -156,7 +181,9 @@ Add the bot to the group and send `em chestunnav ra @YourBot`.
 
 | Task | How |
 |---|---|
-| Change the humour or rules | Edit `src/persona.js`, then `npx.cmd wrangler deploy` |
+| Teach it new jokes or memes | Add to `EXAMPLES` / `MEME_BANK` in `src/examples.js`, then deploy (see step 6) |
+| Change the rules | Edit `src/persona.js`, then deploy (see step 6) |
+| Wipe chat memory | `npx.cmd wrangler d1 execute witty-bot-db --remote --command "DELETE FROM messages"` |
 | Change the AI model | List models at https://console.groq.com/docs/models, set `GROQ_MODEL` in `wrangler.toml`, deploy |
 | Watch live logs | `npx.cmd wrangler tail` |
 | Run tests | `npm test` |
@@ -192,3 +219,12 @@ requests per day, far more than one group chat needs.
 - If a token or key is ever pasted somewhere public, rotate it right away (BotFather `/revoke`,
   and delete and recreate the key in the Groq console).
 - The persona forbids jokes about religion, caste, region, looks, gender or family, as well as slurs and sexual content.
+
+---
+
+## Changelog
+
+| Date | Change |
+|---|---|
+| 2026-11-21 | First version: witty replies on mention/reply, English/Telugu/Hindi, Cloudflare + Groq |
+| 2026-12-13 | **Context + humour upgrade:** chat memory in D1 (last 40 messages per chat/topic, 25 sent as context), bot remembers its own replies, topics kept separate, TFI/Hindi meme bank, few-shot example replies, stronger "understand the context first" rules |

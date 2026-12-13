@@ -11,3 +11,10 @@ GROQ_MODEL = "openai/gpt-oss-120b"
 
 # Secrets (set with `npx wrangler secret put <NAME>`, never written here):
 #   TELEGRAM_BOT_TOKEN, GROQ_API_KEY, WEBHOOK_SECRET
+
+# Chat memory (free Cloudflare D1 database). Keeps only the last ~40 messages per chat/topic.
+[[d1_databases]]
+binding = "DB"
+database_name = "witty-bot-db"
+database_id = "a7cfd429-3d1a-4456-9c1f-193aefff32a2"
+migrations_dir = "migrations"

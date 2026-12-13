@@ -1,7 +1,9 @@
 // Witty Telegram group bot on Cloudflare Workers + Groq (free tiers).
 // Replies only when @mentioned or when someone replies to one of its messages.
+// Remembers the last few group messages (Cloudflare D1) so it understands the context.
 
-import { PERSONA } from "./persona.js";
+import { buildPersona } from "./persona.js";
+import { MEMORY } from "./memory.js";
 
 const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
 
@@ -59,14 +61,35 @@ export async function handleUpdate(update, env) {
   if (!msg || !msg.text || msg.from?.is_bot) return;
 
   const botName = (env.BOT_USERNAME || "").replace(/^@/, "").toLowerCase();
-  if (!shouldReply(msg, botName)) return;
-  console.log(JSON.stringify({ replyingIn: msg.chat?.type, chatId: msg.chat?.id, thread: msg.message_thread_id }));
+  const isGroup = msg.chat?.type === "group" || msg.chat?.type === "supergroup";
+  const threadId = msg.is_topic_message ? msg.message_thread_id : null;
+  const replying = shouldReply(msg, botName);
+
+  // Read the recent chat BEFORE saving this message, so it isn't listed twice.
+  const history = replying && isGroup ? await MEMORY.recent(env.DB, msg.chat.id, threadId) : [];
+
+  // Remember every group message (only the last ~40 per chat/topic are kept).
+  if (isGroup) {
+    await MEMORY.save(env.DB, {
+      chatId: msg.chat.id,
+      threadId,
+      messageId: msg.message_id,
+      userName: displayName(msg.from),
+      isBot: false,
+      replyToName: msg.reply_to_message ? displayName(msg.reply_to_message.from) : null,
+      text: msg.text,
+    });
+  }
+
+  if (!replying) return;
+  console.log(JSON.stringify({ replyingIn: msg.chat?.type, chatId: msg.chat?.id, thread: threadId, history: history.length }));
 
   const userText = cleanText(msg.text, botName);
-  const replyText = await askGroq(env, buildMessages(msg, userText, botName));
+  const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""));
+  const replyText = await askGroq(env, buildMessages(msg, userText, botName, history, persona));
   if (!replyText) return;
 
-  await fetch(TG(env.TELEGRAM_BOT_TOKEN, "sendMessage"), {
+  const res = await fetch(TG(env.TELEGRAM_BOT_TOKEN, "sendMessage"), {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -77,6 +100,25 @@ export async function handleUpdate(update, env) {
       reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
     }),
   });
+
+  // Remember the bot's own reply too, so follow-up questions make sense.
+  if (isGroup) {
+    const sent = await res.json().catch(() => null);
+    await MEMORY.save(env.DB, {
+      chatId: msg.chat.id,
+      threadId,
+      messageId: sent?.result?.message_id ?? 0,
+      userName: "YOU (the bot)",
+      isBot: true,
+      replyToName: displayName(msg.from),
+      text: replyText,
+    });
+  }
+}
+
+export function displayName(user) {
+  if (!user) return "someone";
+  return [user.first_name, user.last_name].filter(Boolean).join(" ") || user.username || "someone";
 }
 
 export function shouldReply(msg, botName) {
@@ -95,27 +137,34 @@ export function shouldReply(msg, botName) {
 
 export function cleanText(text, botName) {
   const re = new RegExp(`@${botName}\\b`, "gi");
-  const t = text.replace(re, "").replace(/^\/\w+\s*/, "").trim();
+  const t = text.replace(re, "").replace(/^\/\w+(@\w+)?\s*/, "").trim();
   return t || "(they just tagged you without saying anything)";
 }
 
-export function buildMessages(msg, userText, botName) {
-  const who = msg.from?.first_name || "someone";
-  const messages = [{ role: "system", content: PERSONA }];
+// Builds the prompt: persona + recent group chat + the message to answer.
+export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName)) {
+  const who = displayName(msg.from);
+  const parts = [];
 
-  // Give the bot the message being replied to, so it understands the context.
+  if (history.length) {
+    const lines = history.map((h) => {
+      const to = h.reply_to_name ? ` (replying to ${h.reply_to_name})` : "";
+      return `[${h.user_name}${to}]: ${h.text}`;
+    });
+    parts.push(`RECENT GROUP CHAT (oldest first, for context):\n${lines.join("\n")}`);
+  }
+
   const quoted = msg.reply_to_message;
   if (quoted?.text) {
-    const isBot = quoted.from?.username?.toLowerCase() === botName;
-    if (isBot) {
-      messages.push({ role: "assistant", content: quoted.text });
-    } else {
-      const qWho = quoted.from?.first_name || "someone";
-      messages.push({ role: "user", content: `[Earlier message from ${qWho}]: ${quoted.text}` });
-    }
+    const qWho = quoted.from?.username?.toLowerCase() === botName ? "YOU (the bot)" : displayName(quoted.from);
+    parts.push(`${who} is replying to this message from ${qWho}:\n"${quoted.text}"`);
   }
-  messages.push({ role: "user", content: `[${who}]: ${userText}` });
-  return messages;
+
+  parts.push(`NOW REPLY TO ${who}:\n${userText}`);
+  return [
+    { role: "system", content: persona },
+    { role: "user", content: parts.join("\n\n") },
+  ];
 }
 
 async function askGroq(env, messages) {
@@ -131,7 +180,7 @@ async function askGroq(env, messages) {
       messages,
       temperature: 0.9,
       // Reasoning models spend some tokens thinking before the reply.
-      max_tokens: 600,
+      max_tokens: 800,
       ...(model.startsWith("openai/gpt-oss") ? { reasoning_effort: "low" } : {}),
       ...(model.startsWith("qwen/") ? { reasoning_format: "hidden" } : {}),
     }),
