@@ -6,11 +6,13 @@ compatibility_date = "2025-01-01"
 # Your bot's username WITHOUT the @. Placeholder: set the real one locally or deploy with
 #   npx wrangler deploy --var BOT_USERNAME:YourBotUsername
 BOT_USERNAME = "YourBotUsername"
-# Groq model. If this one is retired, pick another from https://console.groq.com/docs/models
+# Gemini model (tried first, if the GEMINI_API_KEY secret is set). See https://ai.google.dev/gemini-api/docs/models
+GEMINI_MODEL = "gemini-flash-lite-latest"
+# Groq model (fallback when Gemini is rate-limited or not set up). See https://console.groq.com/docs/models
 GROQ_MODEL = "openai/gpt-oss-120b"
 
 # Secrets (set with `npx wrangler secret put <NAME>`, never written here):
-#   TELEGRAM_BOT_TOKEN, GROQ_API_KEY, WEBHOOK_SECRET
+#   TELEGRAM_BOT_TOKEN, GROQ_API_KEY, GEMINI_API_KEY (optional), WEBHOOK_SECRET
 
 # Chat memory (free Cloudflare D1 database). Keeps only the last ~40 messages per chat/topic.
 [[d1_databases]]

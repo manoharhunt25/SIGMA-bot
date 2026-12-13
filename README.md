@@ -72,7 +72,7 @@ sequenceDiagram
 | **Persona** (`src/persona.js`) | The personality and rules: read the context first, witty, short, Tenglish/Hinglish, friendly teasing only. | This repo |
 | **Meme bank + examples** (`src/examples.js`) | TFI/Hindi dialogues and meme templates, plus example "perfect replies" that teach the bot its style. **Edit this file to teach it your group's humour.** | This repo |
 | **Chat memory** (`src/memory.js`) | Saves every group text message in Cloudflare D1 and keeps only the last 40 per chat/topic. The last 25 are sent to the AI, so it knows what the group is talking about. | Cloudflare D1 (free) |
-| **LLM** | `openai/gpt-oss-120b` on Groq's free tier (fast, handles romanized Telugu well). | Groq |
+| **LLM** (`src/llm.js`) | Tries **Google Gemini** first (free tier, if `GEMINI_API_KEY` is set), and falls back to `openai/gpt-oss-120b` on **Groq** (free tier) when Gemini is rate-limited or down. | Google AI Studio + Groq |
 | **Secrets** | Bot token, Groq key and webhook secret, stored encrypted in Cloudflare, **never in this repo**. | `wrangler secret` |
 
 ### When does the bot reply?
@@ -159,6 +159,7 @@ npx.cmd wrangler d1 migrations apply witty-bot-db --remote
 ```powershell
 npx.cmd wrangler secret put TELEGRAM_BOT_TOKEN
 npx.cmd wrangler secret put GROQ_API_KEY
+npx.cmd wrangler secret put GEMINI_API_KEY   # optional: free key from aistudio.google.com
 npx.cmd wrangler secret put WEBHOOK_SECRET   # any long random letters+digits
 ```
 
@@ -184,7 +185,8 @@ Add the bot to the group and send `em chestunnav ra @YourBot`.
 | Teach it new jokes or memes | Add to `EXAMPLES` / `MEME_BANK` in `src/examples.js`, then deploy (see step 6) |
 | Change the rules | Edit `src/persona.js`, then deploy (see step 6) |
 | Wipe chat memory | `npx.cmd wrangler d1 execute witty-bot-db --remote --command "DELETE FROM messages"` |
-| Change the AI model | List models at https://console.groq.com/docs/models, set `GROQ_MODEL` in `wrangler.toml`, deploy |
+| Add or replace the Gemini key | Create a key at https://aistudio.google.com, then `npx.cmd wrangler secret put GEMINI_API_KEY` |
+| Change the AI model | List models at https://console.groq.com/docs/models, set `GEMINI_MODEL` / `GROQ_MODEL` in `wrangler.toml`, deploy |
 | Watch live logs | `npx.cmd wrangler tail` |
 | Run tests | `npm test` |
 | Rotate the bot token | BotFather `/revoke`, run `npx.cmd wrangler secret put TELEGRAM_BOT_TOKEN`, then open the `/setup` link again |
@@ -228,3 +230,4 @@ requests per day, far more than one group chat needs.
 |---|---|
 | 2026-11-21 | First version: witty replies on mention/reply, English/Telugu/Hindi, Cloudflare + Groq |
 | 2026-12-13 | **Context + humour upgrade:** chat memory in D1 (last 40 messages per chat/topic, 25 sent as context), bot remembers its own replies, topics kept separate, TFI/Hindi meme bank, few-shot example replies, stronger "understand the context first" rules |
+| 2026-12-13 | **Gemini + fallback:** Gemini free tier tried first, Groq used automatically when Gemini hits its limit |

@@ -30,8 +30,13 @@ function fakeDB() {
 const env = { BOT_USERNAME: "funny_bot", TELEGRAM_BOT_TOKEN: "TEST", GROQ_API_KEY: "TEST", WEBHOOK_SECRET: "s3cret", DB: fakeDB() };
 
 let calls = [];
+let geminiStatus = 200; // what the fake Gemini returns
 globalThis.fetch = async (url, opts) => {
   calls.push({ url, body: JSON.parse(opts.body) });
+  if (url.includes("generativelanguage")) {
+    if (geminiStatus !== 200) return new Response('{"error":"quota"}', { status: geminiStatus });
+    return new Response(JSON.stringify({ choices: [{ message: { content: "Gemini joke ra 😎" } }] }));
+  }
   if (url.includes("groq")) {
     return new Response(JSON.stringify({ choices: [{ message: { content: "Arey bhai, nuvvu genius ra 😂" } }] }));
   }
@@ -107,7 +112,20 @@ await send(mention("@funny_bot no memory"));
 assert.equal(calls.length, 2, "still replies without memory");
 env.DB = savedDB;
 
-// 8. Helpers.
+// 8. Gemini first, Groq as fallback.
+env.GEMINI_API_KEY = "TEST";
+await send(mention("@funny_bot gemini try"));
+assert.ok(calls[0].url.includes("generativelanguage"), "tries Gemini first");
+assert.equal(calls.filter((c) => c.url.includes("groq")).length, 0, "no Groq call when Gemini answers");
+assert.equal(calls.at(-1).body.text, "Gemini joke ra 😎");
+geminiStatus = 429;
+await send(mention("@funny_bot gemini quota over"));
+assert.ok(calls.some((c) => c.url.includes("groq")), "falls back to Groq on 429");
+assert.equal(calls.at(-1).body.text, "Arey bhai, nuvvu genius ra 😂");
+geminiStatus = 200;
+delete env.GEMINI_API_KEY;
+
+// 9. Helpers.
 assert.equal(shouldReply(mk("/joke@funny_bot", { entities: [{ type: "bot_command", offset: 0, length: 15 }] }), "funny_bot"), true);
 assert.equal(shouldReply(mention("@other_bot hi"), "funny_bot"), false);
 assert.equal(cleanText("@funny_bot", "funny_bot"), "(they just tagged you without saying anything)");

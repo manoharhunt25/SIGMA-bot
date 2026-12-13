@@ -4,6 +4,7 @@
 
 import { buildPersona } from "./persona.js";
 import { MEMORY } from "./memory.js";
+import { askLLM } from "./llm.js";
 
 const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
 
@@ -50,7 +51,7 @@ export default {
 // Secrets pasted on Windows can carry a stray line break; strip it.
 function cleanEnv(env) {
   const out = { ...env };
-  for (const k of ["TELEGRAM_BOT_TOKEN", "GROQ_API_KEY", "WEBHOOK_SECRET", "BOT_USERNAME", "GROQ_MODEL"]) {
+  for (const k of ["TELEGRAM_BOT_TOKEN", "GROQ_API_KEY", "GEMINI_API_KEY", "WEBHOOK_SECRET", "BOT_USERNAME", "GROQ_MODEL", "GEMINI_MODEL"]) {
     if (typeof out[k] === "string") out[k] = out[k].trim();
   }
   return out;
@@ -86,7 +87,7 @@ export async function handleUpdate(update, env) {
 
   const userText = cleanText(msg.text, botName);
   const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""));
-  const replyText = await askGroq(env, buildMessages(msg, userText, botName, history, persona));
+  const replyText = await askLLM(env, buildMessages(msg, userText, botName, history, persona));
   if (!replyText) return;
 
   const res = await fetch(TG(env.TELEGRAM_BOT_TOKEN, "sendMessage"), {
@@ -165,30 +166,4 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
     { role: "system", content: persona },
     { role: "user", content: parts.join("\n\n") },
   ];
-}
-
-async function askGroq(env, messages) {
-  const model = env.GROQ_MODEL || "openai/gpt-oss-120b";
-  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${env.GROQ_API_KEY}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      temperature: 0.9,
-      // Reasoning models spend some tokens thinking before the reply.
-      max_tokens: 800,
-      ...(model.startsWith("openai/gpt-oss") ? { reasoning_effort: "low" } : {}),
-      ...(model.startsWith("qwen/") ? { reasoning_format: "hidden" } : {}),
-    }),
-  });
-  if (!res.ok) {
-    console.error("Groq error", res.status, await res.text());
-    return res.status === 429 ? "Arey, too many jokes at once 😵 Give me a minute, I'll be back." : null;
-  }
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content?.trim();
 }
