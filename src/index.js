@@ -85,6 +85,13 @@ export async function handleUpdate(update, env) {
   if (!replying) return;
   console.log(JSON.stringify({ replyingIn: msg.chat?.type, chatId: msg.chat?.id, thread: threadId, history: history.length }));
 
+  // Show "typing…" in the chat while the AI thinks (Gemini can take a few seconds).
+  await fetch(TG(env.TELEGRAM_BOT_TOKEN, "sendChatAction"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: msg.chat.id, action: "typing", ...(msg.is_topic_message ? { message_thread_id: msg.message_thread_id } : {}) }),
+  }).catch(() => {});
+
   const userText = cleanText(msg.text, botName);
   const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""));
   const replyText = await askLLM(env, buildMessages(msg, userText, botName, history, persona));

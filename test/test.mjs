@@ -73,7 +73,7 @@ assert.equal(env.DB.rows.length, 2, "should remember group chatter");
 
 // 2. Replies to a mention, with the earlier chat as context.
 await send(mention("@funny_bot evaru better cheppu"));
-assert.equal(calls.length, 2);
+assert.equal(calls.length, 3);
 const user = prompt()[1].content;
 assert.match(user, /RECENT GROUP CHAT/);
 assert.match(user, /\[Priya\]: Ivala biryani tinnanu/);
@@ -82,7 +82,7 @@ assert.match(user, /NOW REPLY TO Ravi:\nevaru better cheppu/);
 assert.doesNotMatch(user, /evaru better cheppu[\s\S]*evaru better cheppu/, "current message not duplicated");
 assert.match(prompt()[0].content, /romanized/);
 assert.match(prompt()[0].content, /MEME BANK/);
-const tg = calls[1];
+const tg = calls.at(-1);
 assert.match(tg.url, /sendMessage$/);
 assert.equal(tg.body.chat_id, -100);
 
@@ -91,7 +91,7 @@ assert.ok(env.DB.rows.some((r) => r.is_bot === 1 && r.text.includes("genius")), 
 
 // 4. Replying to the bot works and includes the quoted bot message.
 await send(mk("ha ha nice one", { reply_to_message: { text: "old joke", from: { username: "Funny_Bot" } } }));
-assert.equal(calls.length, 2);
+assert.equal(calls.length, 3);
 assert.match(prompt()[1].content, /replying to this message from YOU \(the bot\):\n"old joke"/);
 
 // 5. Topics are kept separate.
@@ -109,17 +109,20 @@ const res = await send(mention("@funny_bot hi"), "wrong");
 assert.equal(res.status, 403);
 const savedDB = env.DB; env.DB = undefined;
 await send(mention("@funny_bot no memory"));
-assert.equal(calls.length, 2, "still replies without memory");
+assert.equal(calls.length, 3, "still replies without memory");
 env.DB = savedDB;
 
 // 8. Gemini first, Groq as fallback.
 env.GEMINI_API_KEY = "TEST";
 await send(mention("@funny_bot gemini try"));
-assert.ok(calls[0].url.includes("generativelanguage"), "tries Gemini first");
+assert.match(calls[0].url, /sendChatAction$/, "shows typing first");
+assert.ok(calls[1].url.includes("generativelanguage"), "tries Gemini first");
+assert.equal(calls[1].body.model, "gemini-flash-latest");
 assert.equal(calls.filter((c) => c.url.includes("groq")).length, 0, "no Groq call when Gemini answers");
 assert.equal(calls.at(-1).body.text, "Gemini joke ra 😎");
 geminiStatus = 429;
 await send(mention("@funny_bot gemini quota over"));
+assert.deepEqual(calls.filter((c) => c.url.includes("generativelanguage")).map((c) => c.body.model), ["gemini-flash-latest", "gemini-flash-lite-latest"], "tries both Gemini models");
 assert.ok(calls.some((c) => c.url.includes("groq")), "falls back to Groq on 429");
 assert.equal(calls.at(-1).body.text, "Arey bhai, nuvvu genius ra 😂");
 geminiStatus = 200;

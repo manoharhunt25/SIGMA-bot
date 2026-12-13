@@ -72,7 +72,7 @@ sequenceDiagram
 | **Persona** (`src/persona.js`) | The personality and rules: read the context first, witty, short, Tenglish/Hinglish, friendly teasing only. | This repo |
 | **Meme bank + examples** (`src/examples.js`) | TFI/Hindi dialogues and meme templates, plus example "perfect replies" that teach the bot its style. **Edit this file to teach it your group's humour.** | This repo |
 | **Chat memory** (`src/memory.js`) | Saves every group text message in Cloudflare D1 and keeps only the last 40 per chat/topic. The last 25 are sent to the AI, so it knows what the group is talking about. | Cloudflare D1 (free) |
-| **LLM** (`src/llm.js`) | Tries **Google Gemini** first (free tier, if `GEMINI_API_KEY` is set), and falls back to `openai/gpt-oss-120b` on **Groq** (free tier) when Gemini is rate-limited or down. | Google AI Studio + Groq |
+| **LLM** (`src/llm.js`) | A free fallback chain: **Gemini Flash** (funniest, ~6–8 s) → **Gemini Flash-Lite** (~1 s, used when Flash hits its free daily limit) → `openai/gpt-oss-120b` on **Groq**. Shows "typing…" in the chat while it thinks. | Google AI Studio + Groq |
 | **Secrets** | Bot token, Groq key and webhook secret, stored encrypted in Cloudflare, **never in this repo**. | `wrangler secret` |
 
 ### When does the bot reply?
@@ -231,3 +231,4 @@ requests per day, far more than one group chat needs.
 | 2026-11-21 | First version: witty replies on mention/reply, English/Telugu/Hindi, Cloudflare + Groq |
 | 2026-12-13 | **Context + humour upgrade:** chat memory in D1 (last 40 messages per chat/topic, 25 sent as context), bot remembers its own replies, topics kept separate, TFI/Hindi meme bank, few-shot example replies, stronger "understand the context first" rules |
 | 2026-12-13 | **Gemini + fallback:** Gemini free tier tried first, Groq used automatically when Gemini hits its limit |
+| 2026-12-13 | **Model chain:** Gemini Flash → Flash-Lite → Groq (Gemini tested best for romanized Telugu), plus a "typing…" indicator |

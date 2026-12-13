@@ -6,8 +6,9 @@ compatibility_date = "2025-01-01"
 # Your bot's username WITHOUT the @. Placeholder: set the real one locally or deploy with
 #   npx wrangler deploy --var BOT_USERNAME:YourBotUsername
 BOT_USERNAME = "YourBotUsername"
-# Gemini model (tried first, if the GEMINI_API_KEY secret is set). See https://ai.google.dev/gemini-api/docs/models
-GEMINI_MODEL = "gemini-flash-lite-latest"
+# Gemini models, tried in order (if the GEMINI_API_KEY secret is set): smarter Flash first, then the
+# faster Flash-Lite when Flash hits its free daily limit. See https://ai.google.dev/gemini-api/docs/models
+GEMINI_MODEL = "gemini-flash-latest,gemini-flash-lite-latest"
 # Groq model (fallback when Gemini is rate-limited or not set up). See https://console.groq.com/docs/models
 GROQ_MODEL = "openai/gpt-oss-120b"
 
