@@ -73,7 +73,9 @@ sequenceDiagram
 | **Meme bank + examples** (`src/examples.js`) | TFI/Hindi dialogues and meme templates, plus example "perfect replies" that teach the bot its style. **Edit this file to teach it your group's humour.** | This repo |
 | **Chat memory** (`src/memory.js`) | Saves every group text message in Cloudflare D1 and keeps only the last 40 per chat/topic. The last 25 are sent to the AI, so it knows what the group is talking about. | Cloudflare D1 (free) |
 | **LLM** (`src/llm.js`) | A free fallback chain: **Gemini Flash** (funniest, ~6–8 s) → **Gemini Flash-Lite** (~1 s, used when Flash hits its free daily limit) → `openai/gpt-oss-120b` on **Groq**. Shows "typing…" in the chat while it thinks. | Google AI Studio + Groq |
-| **Secrets** | Bot token, Groq key and webhook secret, stored encrypted in Cloudflare, **never in this repo**. | `wrangler secret` |
+| **Members** (`src/members.js`, `src/commands.js`) | Nicknames and birthdays that members set with `/nick` and `/birthday`. The bot calls people by their nicknames. | Cloudflare D1 (free) |
+| **Greetings** (`src/greetings.js`) | Birthday wishes every day at **00:00 IST** (Cloudflare cron trigger, free) and a welcome for new members. Both written fresh by the AI. | Cloudflare Workers |
+| **Secrets** | Bot token, Groq key, Gemini key and webhook secret, stored encrypted in Cloudflare, **never in this repo**. | `wrangler secret` |
 
 ### When does the bot reply?
 
@@ -85,6 +87,18 @@ sequenceDiagram
 | Direct message (DM) to the bot | ✅ (from anyone) |
 | Normal group chatter | ❌ ignored |
 | Messages from other bots, photos without text | ❌ ignored |
+| Someone joins the group | 👋 welcome message |
+| Midnight IST on someone's saved birthday | 🎂 birthday wish in the group |
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `/nick Bunny` | Set your nickname. The bot calls you by it. |
+| `/birthday 25-12` | Set your birthday (day-month, no year). You get a wish at midnight IST. |
+| `/birthdays` | Show upcoming birthdays. |
+| `/forgetme` | Delete your saved nickname and birthday. |
+| Admin: reply to someone with `/nick X` or `/birthday DD-MM` | Set it for that person. Only group admins can do this. |
 
 The bot sees all group messages (privacy mode is off) but only *answers* the ones above.
 
@@ -94,6 +108,9 @@ automatically on every new message. DMs aren't stored. Let the group know the bo
 short memory. To wipe it:
 `npx.cmd wrangler d1 execute witty-bot-db --remote --command "DELETE FROM messages"`
 
+**Nicknames and birthdays:** only what members choose to set. Birthdays are stored as day and month only.
+Anyone can delete their own details with `/forgetme`.
+
 ---
 
 ## Repository layout
@@ -101,15 +118,21 @@ short memory. To wipe it:
 ```
 witty-bot/
 ├── src/
-│   ├── index.js      # Worker: webhook, reply rules, prompt building, Groq call, Telegram reply
+│   ├── index.js      # Worker: webhook, reply rules, prompt building, daily cron entry
+│   ├── llm.js        # AI chain: Gemini Flash → Flash-Lite → Groq
 │   ├── memory.js     # Chat memory in Cloudflare D1 (save + read recent messages)
+│   ├── members.js    # Nicknames + birthdays storage, date helpers (IST)
+│   ├── commands.js   # /nick /birthday /birthdays /forgetme
+│   ├── greetings.js  # Midnight birthday wishes + new-member welcomes
+│   ├── telegram.js   # Telegram API helper + the "/" command menu
 │   ├── persona.js    # The bot's personality rules
 │   └── examples.js   # ✏️ Meme bank + example replies (edit this to teach it your humour)
 ├── migrations/
-│   └── 0001_chat_memory.sql  # D1 table for chat memory
+│   ├── 0001_chat_memory.sql  # D1 table for chat memory
+│   └── 0002_members.sql      # D1 table for nicknames + birthdays
 ├── test/
-│   └── test.mjs      # Offline tests with fake Telegram + Groq + D1
-├── wrangler.toml     # Cloudflare config: bot username, model, D1 binding (no secrets)
+│   └── test.mjs      # Offline tests: fake Telegram + AI, real SQLite with the migrations
+├── wrangler.toml     # Cloudflare config: models, D1 binding, midnight cron (no secrets)
 ├── package.json
 └── README.md
 ```
@@ -167,11 +190,11 @@ npx.cmd wrangler secret put WEBHOOK_SECRET   # any long random letters+digits
 ```powershell
 npx.cmd wrangler deploy --var BOT_USERNAME:YourBotUsername
 ```
-Then open this once in a browser (it registers the webhook with Telegram):
+Then open this once in a browser (it registers the webhook and the "/" command menu with Telegram):
 ```
 https://witty-bot.<your-subdomain>.workers.dev/setup?key=<WEBHOOK_SECRET>
 ```
-You should see `{"ok":true,"result":true,"description":"Webhook was set"}`.
+You should see `"Webhook was set"` and `"commandsMenu":true`.
 
 ### 7. Test
 Add the bot to the group and send `em chestunnav ra @YourBot`.
@@ -232,3 +255,4 @@ requests per day, far more than one group chat needs.
 | 2026-12-13 | **Context + humour upgrade:** chat memory in D1 (last 40 messages per chat/topic, 25 sent as context), bot remembers its own replies, topics kept separate, TFI/Hindi meme bank, few-shot example replies, stronger "understand the context first" rules |
 | 2026-12-13 | **Gemini + fallback:** Gemini free tier tried first, Groq used automatically when Gemini hits its limit |
 | 2026-12-13 | **Model chain:** Gemini Flash → Flash-Lite → Groq (Gemini tested best for romanized Telugu), plus a "typing…" indicator |
+| 2026-12-13 | **Nicknames + birthdays:** `/nick`, `/birthday`, `/birthdays`, `/forgetme` (admins can set them for others), nicknames used in replies, AI-written birthday wishes at 00:00 IST via cron, new-member welcomes, commands in the `/` menu. Tests now run on real SQLite. |

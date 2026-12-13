@@ -1,33 +1,33 @@
-// Offline test: fakes Telegram, Groq and the D1 database, checks when the bot replies,
+// Offline test: fakes Telegram and the AI, uses real SQLite in place of D1, checks when the bot replies,
 // what it remembers, and what context it sends to the AI.
 import assert from "node:assert/strict";
 import worker, { shouldReply, cleanText } from "../src/index.js";
 import { KEEP } from "../src/memory.js";
+import { parseBirthday, istToday, upcoming } from "../src/members.js";
+import { wishBirthdays } from "../src/greetings.js";
 
-// --- Tiny in-memory stand-in for Cloudflare D1 ---
-function fakeDB() {
-  const rows = [];
-  let nextId = 1;
-  const stmt = (sql) => ({
+// --- Real SQLite (node:sqlite) wrapped to look like Cloudflare D1, with the real migrations ---
+import { DatabaseSync } from "node:sqlite";
+import { readdirSync, readFileSync } from "node:fs";
+function testDB() {
+  const db = new DatabaseSync(":memory:");
+  const dir = new URL("../migrations/", import.meta.url);
+  for (const f of readdirSync(dir).sort()) db.exec(readFileSync(new URL(f, dir), "utf8"));
+  const prepare = (sql) => ({
     bind: (...a) => ({
-      async run() {
-        if (sql.includes("INSERT")) {
-          rows.push({ id: nextId++, chat_id: a[0], thread_id: a[1], message_id: a[2], user_name: a[3], is_bot: a[4], reply_to_name: a[5], text: a[6] });
-        } else if (sql.includes("DELETE")) {
-          const mine = rows.filter((r) => r.chat_id === a[0] && r.thread_id === a[1]).sort((x, y) => y.id - x.id);
-          for (const r of mine.slice(a[2])) rows.splice(rows.indexOf(r), 1);
-        }
-      },
-      async all() {
-        const mine = rows.filter((r) => r.chat_id === a[0] && r.thread_id === a[1]).sort((x, y) => y.id - x.id).slice(0, a[2]);
-        return { results: mine };
-      },
+      async run() { const r = db.prepare(sql).run(...a); return { meta: { changes: r.changes } }; },
+      async all() { return { results: db.prepare(sql).all(...a) }; },
     }),
   });
-  return { rows, prepare: stmt, batch: async (list) => { for (const s of list) await s.run(); } };
+  return {
+    prepare,
+    batch: async (list) => { for (const st of list) await st.run(); },
+    get rows() { return db.prepare("SELECT * FROM messages").all(); },
+    members() { return db.prepare("SELECT * FROM members").all(); },
+  };
 }
 
-const env = { BOT_USERNAME: "funny_bot", TELEGRAM_BOT_TOKEN: "TEST", GROQ_API_KEY: "TEST", WEBHOOK_SECRET: "s3cret", DB: fakeDB() };
+const env = { BOT_USERNAME: "funny_bot", TELEGRAM_BOT_TOKEN: "TEST", GROQ_API_KEY: "TEST", WEBHOOK_SECRET: "s3cret", DB: testDB() };
 
 let calls = [];
 let geminiStatus = 200; // what the fake Gemini returns
@@ -40,12 +40,15 @@ globalThis.fetch = async (url, opts) => {
   if (url.includes("groq")) {
     return new Response(JSON.stringify({ choices: [{ message: { content: "Arey bhai, nuvvu genius ra 😂" } }] }));
   }
+  if (url.endsWith("getChatMember")) {
+    return new Response(JSON.stringify({ ok: true, result: { status: JSON.parse(opts.body).user_id === 42 ? "administrator" : "member" } }));
+  }
   return new Response('{"ok":true,"result":{"message_id":999}}');
 };
 
 const group = { id: -100, type: "supergroup" };
 let mid = 1;
-const mk = (text, extra = {}) => ({ message_id: mid++, chat: group, from: { first_name: "Ravi" }, text, ...extra });
+const mk = (text, extra = {}) => ({ message_id: mid++, chat: group, from: { id: 1, first_name: "Ravi" }, text, ...extra });
 const mention = (text, extra = {}) => mk(text, { entities: [{ type: "mention", offset: text.indexOf("@"), length: 10 }], ...extra });
 
 async function send(message, secret = "s3cret") {
@@ -66,7 +69,7 @@ async function send(message, secret = "s3cret") {
 const prompt = () => calls.find((c) => c.url.includes("groq")).body.messages;
 
 // 1. Ignores normal chatter, but remembers it.
-await send(mk("Ivala biryani tinnanu", { from: { first_name: "Priya" } }));
+await send(mk("Ivala biryani tinnanu", { from: { id: 2, first_name: "Priya" } }));
 await send(mk("Ekkada? Paradise aa?"));
 assert.equal(calls.length, 0, "should not reply to normal chatter");
 assert.equal(env.DB.rows.length, 2, "should remember group chatter");
@@ -133,5 +136,73 @@ assert.equal(shouldReply(mk("/joke@funny_bot", { entities: [{ type: "bot_command
 assert.equal(shouldReply(mention("@other_bot hi"), "funny_bot"), false);
 assert.equal(cleanText("@funny_bot", "funny_bot"), "(they just tagged you without saying anything)");
 assert.equal(cleanText("/command1@funny_bot hello", "funny_bot"), "hello");
+
+// 10. Commands: nick, birthday, birthdays, forgetme.
+const cmd = (text, extra = {}) => mk(text, { entities: [{ type: "bot_command", offset: 0, length: text.split(" ")[0].length }], ...extra });
+const lastText = () => calls.filter((c) => c.url.endsWith("sendMessage")).at(-1)?.body.text;
+
+await send(cmd("/nick Bunny"));
+assert.match(lastText(), /Bunny/);
+assert.equal(calls.filter((c) => c.url.includes("groq")).length, 0, "commands don't call the AI");
+assert.equal(env.DB.members().find((m) => m.user_id === 1).nickname, "Bunny");
+
+await send(cmd("/birthday 25-12"));
+assert.match(lastText(), /25 Dec/);
+await send(cmd("/birthday 31-02"));
+assert.match(lastText(), /Format/, "rejects impossible dates");
+await send(cmd("/nick"));
+assert.match(lastText(), /Usage/);
+await send(cmd("/nick@other_bot Bunny2"));
+assert.equal(calls.length, 0, "ignores commands meant for another bot");
+
+// Non-admin can't set someone else's nickname; admin (id 42) can.
+const priyaMsg = { message_id: 5, from: { id: 2, first_name: "Priya" }, text: "hi" };
+await send(cmd("/nick Chinni", { reply_to_message: priyaMsg }));
+assert.match(lastText(), /Only group admins/);
+await send(cmd("/nick Chinni", { from: { id: 42, first_name: "Admin" }, reply_to_message: priyaMsg }));
+assert.match(lastText(), /Priya is now "Chinni"/);
+await send(cmd("/birthday 1-1", { from: { id: 42, first_name: "Admin" }, reply_to_message: priyaMsg }));
+assert.equal(env.DB.members().find((m) => m.user_id === 2).bday_month, 1);
+
+await send(cmd("/birthdays"));
+assert.match(lastText(), /Upcoming birthdays/);
+assert.match(lastText(), /25 Dec - Bunny/);
+
+// 11. Nicknames reach the AI prompt.
+await send(mention("@funny_bot nenu evaru?"));
+const p = prompt()[1].content;
+assert.match(p, /Ravi = "Bunny"/);
+assert.match(p, /Priya = "Chinni"/);
+assert.match(p, /NOW REPLY TO Ravi \(nickname: Bunny\)/);
+
+// 12. Welcome new members (not bots).
+await send({ message_id: mid++, chat: group, from: { id: 7, first_name: "Teja" }, new_chat_members: [{ id: 7, first_name: "Teja" }, { id: 8, is_bot: true, first_name: "Spam" }] });
+assert.ok(calls.some((c) => c.url.includes("groq")), "welcome is written by the AI");
+assert.equal(lastText(), "Arey bhai, nuvvu genius ra 😂");
+assert.match(prompt()[1].content, /joined the group: Teja\./);
+
+// 13. Birthday cron: wishes once per year, at 00:00 IST on the right day.
+calls = [];
+const xmasIST = new Date("2026-12-24T18:30:00Z"); // = 25 Dec 00:00 IST
+assert.deepEqual([istToday(xmasIST).day, istToday(xmasIST).month], [25, 12]);
+assert.equal(await wishBirthdays(env, xmasIST), 1);
+const wish = calls.filter((c) => c.url.endsWith("sendMessage")).at(-1).body;
+assert.equal(wish.parse_mode, "HTML");
+assert.match(wish.text, /^🎂 <a href="tg:\/\/user\?id=1">Bunny<\/a> /);
+assert.equal(await wishBirthdays(env, xmasIST), 0, "no double wish the same year");
+assert.equal(await wishBirthdays(env, new Date("2027-12-24T18:30:00Z")), 1, "wishes again next year");
+
+// /forgetme removes everything.
+await send(cmd("/forgetme"));
+assert.match(lastText(), /Deleted/);
+assert.equal(env.DB.members().some((m) => m.user_id === 1), false);
+
+// 14. Date helpers.
+assert.deepEqual(parseBirthday("5/3"), { day: 5, month: 3 });
+assert.equal(parseBirthday("29-02")?.day, 29);
+assert.equal(parseBirthday("hello"), null);
+const feb28 = istToday(new Date("2027-02-27T18:30:00Z")); // 28 Feb 2027, not a leap year
+assert.equal(feb28.dates.length, 2, "29 Feb birthdays wished on 28 Feb in non-leap years");
+assert.deepEqual(upcoming([{ bday_day: 1, bday_month: 1 }, { bday_day: 26, bday_month: 12 }], { day: 25, month: 12 }).map((m) => m.bday_month), [12, 1]);
 
 console.log("All tests passed ✅");

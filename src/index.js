@@ -5,6 +5,10 @@
 import { buildPersona } from "./persona.js";
 import { MEMORY } from "./memory.js";
 import { askLLM } from "./llm.js";
+import { MEMBERS, istToday } from "./members.js";
+import { parseCommand, handleCommand } from "./commands.js";
+import { wishBirthdays, welcome } from "./greetings.js";
+import { tg, COMMANDS } from "./telegram.js";
 
 const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
 
@@ -28,7 +32,12 @@ export default {
           drop_pending_updates: true,
         }),
       });
-      return new Response(await res.text(), {
+      // Show the commands in the bot's "/" menu (in groups and DMs).
+      const menu = await Promise.all(
+        [{ type: "all_group_chats" }, { type: "default" }].map((scope) => tg(env, "setMyCommands", { commands: COMMANDS, scope })),
+      );
+      const webhook = await res.json();
+      return new Response(JSON.stringify({ webhook, commandsMenu: menu.every((m) => m.ok) }), {
         headers: { "content-type": "application/json" },
       });
     }
@@ -46,6 +55,12 @@ export default {
 
     return new Response("Witty bot is running.");
   },
+
+  // Daily cron (see wrangler.toml): birthday wishes at 00:00 IST.
+  async scheduled(event, env, ctx) {
+    env = cleanEnv(env);
+    ctx.waitUntil(wishBirthdays(env).catch((e) => console.error("birthday job failed", e)));
+  },
 };
 
 // Secrets pasted on Windows can carry a stray line break; strip it.
@@ -59,10 +74,19 @@ function cleanEnv(env) {
 
 export async function handleUpdate(update, env) {
   const msg = update.message;
-  if (!msg || !msg.text || msg.from?.is_bot) return;
+  if (!msg || msg.from?.is_bot) return;
 
   const botName = (env.BOT_USERNAME || "").replace(/^@/, "").toLowerCase();
   const isGroup = msg.chat?.type === "group" || msg.chat?.type === "supergroup";
+
+  // Someone joined the group: welcome them.
+  if (isGroup && msg.new_chat_members?.length) return welcome(env, msg, displayName);
+  if (!msg.text) return;
+
+  // /nick, /birthday, /birthdays, /forgetme
+  const command = parseCommand(msg, botName);
+  if (command) return handleCommand(msg, env, command, displayName);
+
   const threadId = msg.is_topic_message ? msg.message_thread_id : null;
   const replying = shouldReply(msg, botName);
 
@@ -94,7 +118,8 @@ export async function handleUpdate(update, env) {
 
   const userText = cleanText(msg.text, botName);
   const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""));
-  const replyText = await askLLM(env, buildMessages(msg, userText, botName, history, persona));
+  const people = isGroup ? await MEMBERS.list(env.DB, msg.chat.id) : [];
+  const replyText = await askLLM(env, buildMessages(msg, userText, botName, history, persona, people));
   if (!replyText) return;
 
   const res = await fetch(TG(env.TELEGRAM_BOT_TOKEN, "sendMessage"), {
@@ -150,9 +175,21 @@ export function cleanText(text, botName) {
 }
 
 // Builds the prompt: persona + recent group chat + the message to answer.
-export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName)) {
-  const who = displayName(msg.from);
+export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName), people = []) {
+  const nickOf = new Map(people.filter((p) => p.nickname).map((p) => [p.user_id, p.nickname]));
+  const realName = displayName(msg.from);
+  const who = nickOf.has(msg.from?.id) ? `${realName} (nickname: ${nickOf.get(msg.from.id)})` : realName;
   const parts = [];
+
+  const named = people.filter((p) => p.nickname);
+  if (named.length) {
+    parts.push(`GROUP MEMBERS' NICKNAMES (call people by these):\n${named.map((p) => `- ${p.display_name} = "${p.nickname}"`).join("\n")}`);
+  }
+  const today = istToday();
+  const bdays = people.filter((p) => p.bday_day === today.day && p.bday_month === today.month);
+  if (bdays.length) {
+    parts.push(`TODAY IS THE BIRTHDAY OF: ${bdays.map((p) => p.nickname || p.display_name).join(", ")} 🎂 (work it in if it fits)`);
+  }
 
   if (history.length) {
     const lines = history.map((h) => {
