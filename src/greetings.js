@@ -8,11 +8,11 @@ function persona(env) {
   return buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""));
 }
 
-async function write(env, instruction, fallback) {
+async function write(env, instruction, fallback, stats = {}) {
   const text = await askLLM(env, [
     { role: "system", content: persona(env) },
     { role: "user", content: instruction },
-  ]);
+  ], stats);
   // Never let the 429 "too many jokes" line stand in for a birthday wish.
   return text && !text.startsWith("Arey, too many jokes") ? text : fallback;
 }
@@ -41,7 +41,7 @@ export async function wishBirthdays(env, now = new Date()) {
 }
 
 // Welcomes people who join the group and tells them how to set their nickname/birthday.
-export async function welcome(env, msg, displayName) {
+export async function welcome(env, msg, displayName, stats = {}) {
   const people = (msg.new_chat_members || []).filter((u) => !u.is_bot);
   if (!people.length) return;
   const names = people.map(displayName).join(", ");
@@ -50,6 +50,7 @@ export async function welcome(env, msg, displayName) {
     `New member(s) just joined the group: ${names}. Welcome them in 1-2 funny, friendly lines (English/Telugu/Hindi mix, ` +
       `romanized). Then on a new line tell them to set a nickname with /nick and their birthday with /birthday DD-MM.`,
     `Welcome ${names}! 🎉 Group lo inko legend join ayyaru.\nSet your nickname with /nick and birthday with /birthday DD-MM 🎂`,
+    stats,
   );
   await tg(env, "sendMessage", {
     chat_id: msg.chat.id,

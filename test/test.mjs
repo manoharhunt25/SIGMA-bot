@@ -24,6 +24,7 @@ function testDB() {
     batch: async (list) => { for (const st of list) await st.run(); },
     get rows() { return db.prepare("SELECT * FROM messages").all(); },
     members() { return db.prepare("SELECT * FROM members").all(); },
+    events() { return db.prepare("SELECT * FROM bot_events ORDER BY id DESC").all(); },
   };
 }
 
@@ -32,14 +33,21 @@ const env = { BOT_USERNAME: "funny_bot", TELEGRAM_BOT_TOKEN: "TEST", GROQ_API_KE
 let calls = [];
 let geminiStatus = 200; // what the fake Gemini returns
 globalThis.fetch = async (url, opts) => {
-  calls.push({ url, body: JSON.parse(opts.body) });
+  calls.push({ url, body: opts?.body ? JSON.parse(opts.body) : null });
   if (url.includes("generativelanguage")) {
+    // "hang" = never answers (like Gemini Flash's free tier taking 60-110 s); only the timeout ends it.
+    if (geminiStatus === "hang") {
+      const keepAlive = setTimeout(() => {}, 5000); // Node doesn't wait on AbortSignal.timeout alone
+      return new Promise((_, reject) => opts.signal.addEventListener("abort", () => (clearTimeout(keepAlive), reject(opts.signal.reason))));
+    }
     if (geminiStatus !== 200) return new Response('{"error":"quota"}', { status: geminiStatus });
     return new Response(JSON.stringify({ choices: [{ message: { content: "Gemini joke ra 😎" } }] }));
   }
   if (url.includes("groq")) {
     return new Response(JSON.stringify({ choices: [{ message: { content: "Arey bhai, nuvvu genius ra 😂" } }] }));
   }
+  if (url.endsWith("getMe")) return new Response('{"ok":true,"result":{"username":"funny_bot","first_name":"Funny","can_read_all_group_messages":true}}');
+  if (url.endsWith("getWebhookInfo")) return new Response('{"ok":true,"result":{"url":"https://w.example/webhook","pending_update_count":0}}');
   if (url.endsWith("getChatMember")) {
     return new Response(JSON.stringify({ ok: true, result: { status: JSON.parse(opts.body).user_id === 42 ? "administrator" : "member" } }));
   }
@@ -120,7 +128,8 @@ env.GEMINI_API_KEY = "TEST";
 await send(mention("@funny_bot gemini try"));
 assert.match(calls[0].url, /sendChatAction$/, "shows typing first");
 assert.ok(calls[1].url.includes("generativelanguage"), "tries Gemini first");
-assert.equal(calls[1].body.model, "gemini-flash-latest");
+assert.equal(calls[1].body.model, "gemini-flash-lite-latest", "fast Flash-Lite is the default");
+env.GEMINI_MODEL = "gemini-flash-latest,gemini-flash-lite-latest";
 assert.equal(calls.filter((c) => c.url.includes("groq")).length, 0, "no Groq call when Gemini answers");
 assert.equal(calls.at(-1).body.text, "Gemini joke ra 😎");
 geminiStatus = 429;
@@ -128,6 +137,20 @@ await send(mention("@funny_bot gemini quota over"));
 assert.deepEqual(calls.filter((c) => c.url.includes("generativelanguage")).map((c) => c.body.model), ["gemini-flash-latest", "gemini-flash-lite-latest"], "tries both Gemini models");
 assert.ok(calls.some((c) => c.url.includes("groq")), "falls back to Groq on 429");
 assert.equal(calls.at(-1).body.text, "Arey bhai, nuvvu genius ra 😂");
+
+// A Gemini call that hangs is cut off by the timeout and Groq answers instead.
+geminiStatus = "hang";
+env.LLM_TIMEOUT_MS = "50";
+const t0 = Date.now();
+await send(mention("@funny_bot gemini stuck"));
+assert.ok(Date.now() - t0 < 2000, "doesn't wait for a hanging model");
+assert.equal(calls.at(-1).body.text, "Arey bhai, nuvvu genius ra 😂", "Groq answers after Gemini times out");
+const ev = env.DB.events()[0];
+assert.equal(ev.ok, 1);
+assert.equal(ev.provider, "groq");
+assert.match(ev.failed_attempts, /timeout/, "records which model timed out");
+delete env.LLM_TIMEOUT_MS;
+delete env.GEMINI_MODEL;
 geminiStatus = 200;
 delete env.GEMINI_API_KEY;
 
@@ -204,5 +227,29 @@ assert.equal(parseBirthday("hello"), null);
 const feb28 = istToday(new Date("2027-02-27T18:30:00Z")); // 28 Feb 2027, not a leap year
 assert.equal(feb28.dates.length, 2, "29 Feb birthdays wished on 28 Feb in non-leap years");
 assert.deepEqual(upcoming([{ bday_day: 1, bday_month: 1 }, { bday_day: 26, bday_month: 12 }], { day: 25, month: 12 }).map((m) => m.bday_month), [12, 1]);
+
+// 15. Every reply/command/welcome is recorded for the dashboard (no message text stored).
+const evs = env.DB.events();
+assert.ok(evs.length > 10);
+assert.ok(evs.every((e) => e.ok !== -1), "nothing left unfinished");
+assert.ok(evs.some((e) => e.kind === "reply" && e.total_ms != null && e.model));
+assert.ok(evs.some((e) => e.kind === "command" && e.note === "/nick"));
+assert.ok(evs.some((e) => e.kind === "welcome"));
+assert.ok(!JSON.stringify(evs).includes("biryani"), "no chat text in events");
+
+// 16. Health API needs the key; dashboard page loads.
+const get = (path, auth) => worker.fetch(new Request("https://w.example" + path, { headers: auth ? { authorization: "Bearer " + auth } : {} }), env, { waitUntil() {} });
+assert.equal((await get("/api/health")).status, 403);
+assert.equal((await get("/api/health", "wrong")).status, 403);
+const health = await (await get("/api/health", "s3cret")).json();
+assert.equal(health.bots[0].username, "funny_bot");
+assert.equal(health.db.ok, true);
+assert.ok(health.summary.sent > 0);
+assert.ok(!JSON.stringify(health).includes("TEST"), "no tokens or keys in the report");
+env.DASHBOARD_KEY = "dash";
+assert.equal((await get("/api/health", "s3cret")).status, 403, "dashboard key replaces webhook secret when set");
+assert.equal((await get("/api/health", "dash")).status, 200);
+const page = await get("/dashboard");
+assert.match(await page.text(), /<title>Bot health<\/title>/);
 
 console.log("All tests passed ✅");

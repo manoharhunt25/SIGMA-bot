@@ -9,6 +9,8 @@ import { MEMBERS, istToday } from "./members.js";
 import { parseCommand, handleCommand } from "./commands.js";
 import { wishBirthdays, welcome } from "./greetings.js";
 import { tg, COMMANDS } from "./telegram.js";
+import { EVENTS } from "./events.js";
+import { healthReport, DASHBOARD_HTML } from "./health.js";
 
 const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
 
@@ -49,8 +51,21 @@ export default {
       }
       const update = await request.json().catch(() => null);
       // Answer Telegram immediately; do the slow AI call in the background.
-      if (update) ctx.waitUntil(handleUpdate(update, env).catch((e) => console.error(e)));
+      const received = Date.now();
+      if (update) ctx.waitUntil(handleUpdate(update, env, received).catch((e) => console.error(e)));
       return new Response("ok");
+    }
+
+    // Health dashboard: the page itself holds no data; it asks /api/health with the dashboard key.
+    if (request.method === "GET" && url.pathname === "/dashboard") {
+      return new Response(DASHBOARD_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    }
+    if (request.method === "GET" && url.pathname === "/api/health") {
+      const key = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+      const want = env.DASHBOARD_KEY || env.WEBHOOK_SECRET;
+      if (!want || key !== want) return new Response("Forbidden", { status: 403 });
+      const report = await healthReport(env, { probe: url.searchParams.get("probe") === "1" });
+      return new Response(JSON.stringify(report), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
     }
 
     return new Response("Witty bot is running.");
@@ -59,94 +74,137 @@ export default {
   // Daily cron (see wrangler.toml): birthday wishes at 00:00 IST.
   async scheduled(event, env, ctx) {
     env = cleanEnv(env);
-    ctx.waitUntil(wishBirthdays(env).catch((e) => console.error("birthday job failed", e)));
+    ctx.waitUntil(
+      (async () => {
+        const started = Date.now();
+        const id = await EVENTS.start(env.DB, "birthday_run");
+        let wished = 0;
+        try {
+          wished = await wishBirthdays(env);
+          await EVENTS.finish(env.DB, id, { ok: true, totalMs: Date.now() - started, note: `${wished} wish(es)` });
+        } catch (e) {
+          console.error("birthday job failed", e);
+          await EVENTS.finish(env.DB, id, { ok: false, totalMs: Date.now() - started, note: String(e).slice(0, 200) });
+        }
+      })(),
+    );
   },
 };
 
 // Secrets pasted on Windows can carry a stray line break; strip it.
 function cleanEnv(env) {
   const out = { ...env };
-  for (const k of ["TELEGRAM_BOT_TOKEN", "GROQ_API_KEY", "GEMINI_API_KEY", "WEBHOOK_SECRET", "BOT_USERNAME", "GROQ_MODEL", "GEMINI_MODEL"]) {
+  for (const k of ["TELEGRAM_BOT_TOKEN", "GROQ_API_KEY", "GEMINI_API_KEY", "WEBHOOK_SECRET", "BOT_USERNAME", "GROQ_MODEL", "GEMINI_MODEL", "DASHBOARD_KEY", "MONITOR_BOT_TOKENS"]) {
     if (typeof out[k] === "string") out[k] = out[k].trim();
   }
   return out;
 }
 
-export async function handleUpdate(update, env) {
+export async function handleUpdate(update, env, received = Date.now()) {
   const msg = update.message;
   if (!msg || msg.from?.is_bot) return;
 
   const botName = (env.BOT_USERNAME || "").replace(/^@/, "").toLowerCase();
   const isGroup = msg.chat?.type === "group" || msg.chat?.type === "supergroup";
+  const deliveryMs = msg.date ? Math.max(0, received - msg.date * 1000) : null;
 
   // Someone joined the group: welcome them.
-  if (isGroup && msg.new_chat_members?.length) return welcome(env, msg, displayName);
+  if (isGroup && msg.new_chat_members?.length) {
+    return track(env, "welcome", msg, deliveryMs, received, async (stats) => {
+      await welcome(env, msg, displayName, stats);
+      return true;
+    });
+  }
   if (!msg.text) return;
 
   // /nick, /birthday, /birthdays, /forgetme
   const command = parseCommand(msg, botName);
-  if (command) return handleCommand(msg, env, command, displayName);
-
-  const threadId = msg.is_topic_message ? msg.message_thread_id : null;
-  const replying = shouldReply(msg, botName);
-
-  // Read the recent chat BEFORE saving this message, so it isn't listed twice.
-  const history = replying && isGroup ? await MEMORY.recent(env.DB, msg.chat.id, threadId) : [];
-
-  // Remember every group message (only the last ~40 per chat/topic are kept).
-  if (isGroup) {
-    await MEMORY.save(env.DB, {
-      chatId: msg.chat.id,
-      threadId,
-      messageId: msg.message_id,
-      userName: displayName(msg.from),
-      isBot: false,
-      replyToName: msg.reply_to_message ? displayName(msg.reply_to_message.from) : null,
-      text: msg.text,
+  if (command) {
+    return track(env, "command", msg, deliveryMs, received, async (stats) => {
+      stats.note = "/" + command.cmd;
+      const r = await handleCommand(msg, env, command, displayName);
+      return r?.ok !== false;
     });
   }
 
-  if (!replying) return;
-  console.log(JSON.stringify({ replyingIn: msg.chat?.type, chatId: msg.chat?.id, thread: threadId, history: history.length }));
+  const threadId = msg.is_topic_message ? msg.message_thread_id : null;
+  const userRow = {
+    chatId: msg.chat.id,
+    threadId,
+    messageId: msg.message_id,
+    userName: displayName(msg.from),
+    isBot: false,
+    replyToName: msg.reply_to_message ? displayName(msg.reply_to_message.from) : null,
+    text: msg.text,
+  };
 
-  // Show "typing…" in the chat while the AI thinks (Gemini can take a few seconds).
-  await fetch(TG(env.TELEGRAM_BOT_TOKEN, "sendChatAction"), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ chat_id: msg.chat.id, action: "typing", ...(msg.is_topic_message ? { message_thread_id: msg.message_thread_id } : {}) }),
-  }).catch(() => {});
+  if (!shouldReply(msg, botName)) {
+    // Not for us: just remember it (only the last ~40 per chat/topic are kept).
+    if (isGroup) await MEMORY.save(env.DB, userRow);
+    return;
+  }
 
-  const userText = cleanText(msg.text, botName);
-  const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""));
-  const people = isGroup ? await MEMBERS.list(env.DB, msg.chat.id) : [];
-  const replyText = await askLLM(env, buildMessages(msg, userText, botName, history, persona, people));
-  if (!replyText) return;
+  return track(env, "reply", msg, deliveryMs, received, async (stats) => {
+    // Show "typing…" right away, and read the chat context + nicknames at the same time.
+    const typing = tg(env, "sendChatAction", {
+      chat_id: msg.chat.id,
+      action: "typing",
+      ...(msg.is_topic_message ? { message_thread_id: msg.message_thread_id } : {}),
+    }).catch(() => {});
+    const [history, people] = await Promise.all([
+      isGroup ? MEMORY.recent(env.DB, msg.chat.id, threadId) : [],
+      isGroup ? MEMBERS.list(env.DB, msg.chat.id) : [],
+    ]);
+    // Save this message (after reading history, so it isn't listed twice) while the AI thinks.
+    const saving = isGroup ? MEMORY.save(env.DB, userRow) : null;
+    console.log(JSON.stringify({ replyingIn: msg.chat?.type, chatId: msg.chat?.id, thread: threadId, history: history.length, deliveryMs }));
 
-  const res = await fetch(TG(env.TELEGRAM_BOT_TOKEN, "sendMessage"), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
+    const userText = cleanText(msg.text, botName);
+    const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""));
+    const replyText = await askLLM(env, buildMessages(msg, userText, botName, history, persona, people), stats);
+    await Promise.all([typing, saving]);
+    if (!replyText) {
+      stats.note = "no AI answered";
+      return false;
+    }
+
+    const sent = await tg(env, "sendMessage", {
       chat_id: msg.chat.id,
       // Keep the reply in the same topic when the group uses topics.
       ...(msg.is_topic_message ? { message_thread_id: msg.message_thread_id } : {}),
       text: replyText.slice(0, 4000),
       reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
-    }),
-  });
-
-  // Remember the bot's own reply too, so follow-up questions make sense.
-  if (isGroup) {
-    const sent = await res.json().catch(() => null);
-    await MEMORY.save(env.DB, {
-      chatId: msg.chat.id,
-      threadId,
-      messageId: sent?.result?.message_id ?? 0,
-      userName: "YOU (the bot)",
-      isBot: true,
-      replyToName: displayName(msg.from),
-      text: replyText,
     });
+    if (!sent?.ok) stats.note = "telegram: " + String(sent?.description || "send failed").slice(0, 150);
+
+    // Remember the bot's own reply too, so follow-up questions make sense.
+    if (isGroup) {
+      await MEMORY.save(env.DB, {
+        chatId: msg.chat.id,
+        threadId,
+        messageId: sent?.result?.message_id ?? 0,
+        userName: "YOU (the bot)",
+        isBot: true,
+        replyToName: displayName(msg.from),
+        text: replyText,
+      });
+    }
+    return !!sent?.ok;
+  });
+}
+
+// Runs one piece of work and records how it went (for the health dashboard).
+async function track(env, kind, msg, deliveryMs, received, work) {
+  const id = await EVENTS.start(env.DB, kind, { chatType: msg.chat?.type, deliveryMs });
+  const stats = {};
+  let ok = false;
+  try {
+    ok = await work(stats);
+  } catch (e) {
+    stats.note = String(e).slice(0, 200);
+    console.error(kind, "failed", e);
   }
+  await EVENTS.finish(env.DB, id, { ...stats, ok, totalMs: Date.now() - received });
 }
 
 export function displayName(user) {
