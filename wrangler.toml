@@ -2,9 +2,9 @@ name = "witty-bot"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
 
-# Birthday wishes: every day at 18:30 UTC = 00:00 IST.
+# Crons: birthday wishes every day at 18:30 UTC = 00:00 IST; health alert check every 10 minutes.
 [triggers]
-crons = ["30 18 * * *"]
+crons = ["30 18 * * *", "*/10 * * * *"]
 
 [vars]
 # Your bot's username WITHOUT the @. Placeholder: set the real one locally or deploy with

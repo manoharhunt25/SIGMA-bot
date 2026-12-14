@@ -25,6 +25,7 @@ function testDB() {
     get rows() { return db.prepare("SELECT * FROM messages").all(); },
     members() { return db.prepare("SELECT * FROM members").all(); },
     events() { return db.prepare("SELECT * FROM bot_events ORDER BY id DESC").all(); },
+    raw(sql) { db.exec(sql); },
   };
 }
 
@@ -250,6 +251,42 @@ env.DASHBOARD_KEY = "dash";
 assert.equal((await get("/api/health", "s3cret")).status, 403, "dashboard key replaces webhook secret when set");
 assert.equal((await get("/api/health", "dash")).status, 200);
 const page = await get("/dashboard");
-assert.match(await page.text(), /<title>Bot health<\/title>/);
+assert.match(await page.text(), /<title>HUNT's BOTS · Health<\/title>/);
+assert.equal(health.daily.length, 7, "7-day trend");
+assert.equal(health.heat.length, 7);
+assert.equal(health.heat[0].length, 24);
+assert.ok(health.heat.flat().reduce((a, b) => a + b, 0) > 0, "heatmap counts interactions");
+assert.equal(typeof health.community.members, "number");
+assert.equal(health.alerts.enabled, false);
+
+// 17. Telegram alerts: DM only when the level changes, then a recovery DM.
+const tick = async () => { const p = []; await worker.scheduled({ cron: "*/10 * * * *" }, env, { waitUntil: (x) => p.push(x) }); await Promise.all(p); };
+const dms = () => calls.filter((c) => c.url.endsWith("sendMessage") && c.body.chat_id === "777");
+calls = [];
+await tick();
+assert.equal(dms().length, 0, "alerts off without ALERT_CHAT_ID");
+env.ALERT_CHAT_ID = "777";
+await tick();
+assert.equal(dms().length, 0, "no alert while healthy");
+geminiStatus = 500; env.GEMINI_API_KEY = "TEST"; const savedGroq = env.GROQ_API_KEY; delete env.GROQ_API_KEY;
+await send(mention("@funny_bot everything down"));
+assert.equal(env.DB.events()[0].ok, 0, "failure recorded");
+calls = [];
+await tick();
+assert.equal(dms().length, 1, "alert sent when a reply fails");
+assert.match(dms()[0].body.text, /HUNT's BOTS — Needs attention/);
+assert.match(dms()[0].body.text, /1 reply failed/);
+calls = [];
+await tick();
+assert.equal(dms().length, 0, "no repeat alert for the same problem");
+env.GROQ_API_KEY = savedGroq; geminiStatus = 200; delete env.GEMINI_API_KEY;
+env.DB.raw("UPDATE bot_events SET ts = ts - 3600000 WHERE ok = 0");
+calls = [];
+await tick();
+assert.equal(dms().length, 1, "recovery message once healthy again");
+assert.match(dms()[0].body.text, /All systems operational/);
+const post = await worker.fetch(new Request("https://w.example/api/alert-test", { method: "POST", headers: { authorization: "Bearer dash" } }), env, { waitUntil() {} });
+assert.equal((await post.json()).ok, true, "test alert endpoint");
+assert.match(dms().at(-1).body.text, /test alert/);
 
 console.log("All tests passed ✅");

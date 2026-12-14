@@ -11,7 +11,9 @@ import { wishBirthdays, welcome } from "./greetings.js";
 import { tg, COMMANDS } from "./telegram.js";
 import { EVENTS } from "./events.js";
 import { healthReport, DASHBOARD_HTML } from "./health.js";
+import { checkAndAlert, sendAlert } from "./alerts.js";
 
+const BIRTHDAY_CRON = "30 18 * * *";
 const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
 
 export default {
@@ -60,10 +62,16 @@ export default {
     if (request.method === "GET" && url.pathname === "/dashboard") {
       return new Response(DASHBOARD_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     }
-    if (request.method === "GET" && url.pathname === "/api/health") {
+    if (url.pathname === "/api/health" || url.pathname === "/api/alert-test") {
       const key = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
       const want = env.DASHBOARD_KEY || env.WEBHOOK_SECRET;
       if (!want || key !== want) return new Response("Forbidden", { status: 403 });
+      if (url.pathname === "/api/alert-test") {
+        if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
+        if (!env.ALERT_CHAT_ID) return Response.json({ ok: false, error: "ALERT_CHAT_ID is not set" });
+        const sent = await sendAlert(env, await healthReport(env, { light: true }), true);
+        return Response.json({ ok: !!sent?.ok, error: sent?.ok ? null : sent?.description || "send failed" });
+      }
       const report = await healthReport(env, { probe: url.searchParams.get("probe") === "1" });
       return new Response(JSON.stringify(report), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
     }
@@ -71,9 +79,13 @@ export default {
     return new Response("Witty bot is running.");
   },
 
-  // Daily cron (see wrangler.toml): birthday wishes at 00:00 IST.
+  // Crons (see wrangler.toml): health alerts every 10 min, birthday wishes at 00:00 IST.
   async scheduled(event, env, ctx) {
     env = cleanEnv(env);
+    if (event.cron !== BIRTHDAY_CRON) {
+      ctx.waitUntil(checkAndAlert(env).catch((e) => console.error("alert check failed", e)));
+      return;
+    }
     ctx.waitUntil(
       (async () => {
         const started = Date.now();
@@ -94,7 +106,7 @@ export default {
 // Secrets pasted on Windows can carry a stray line break; strip it.
 function cleanEnv(env) {
   const out = { ...env };
-  for (const k of ["TELEGRAM_BOT_TOKEN", "GROQ_API_KEY", "GEMINI_API_KEY", "WEBHOOK_SECRET", "BOT_USERNAME", "GROQ_MODEL", "GEMINI_MODEL", "DASHBOARD_KEY", "MONITOR_BOT_TOKENS"]) {
+  for (const k of ["TELEGRAM_BOT_TOKEN", "GROQ_API_KEY", "GEMINI_API_KEY", "WEBHOOK_SECRET", "BOT_USERNAME", "GROQ_MODEL", "GEMINI_MODEL", "DASHBOARD_KEY", "MONITOR_BOT_TOKENS", "ALERT_CHAT_ID", "DASHBOARD_URL"]) {
     if (typeof out[k] === "string") out[k] = out[k].trim();
   }
   return out;

@@ -75,7 +75,7 @@ sequenceDiagram
 | **LLM** (`src/llm.js`) | A free fallback chain: **Gemini Flash** (funniest, ~6–8 s) → **Gemini Flash-Lite** (~1 s, used when Flash hits its free daily limit) → `openai/gpt-oss-120b` on **Groq**. Shows "typing…" in the chat while it thinks. | Google AI Studio + Groq |
 | **Members** (`src/members.js`, `src/commands.js`) | Nicknames and birthdays that members set with `/nick` and `/birthday`. The bot calls people by their nicknames. | Cloudflare D1 (free) |
 | **Greetings** (`src/greetings.js`) | Birthday wishes every day at **00:00 IST** (Cloudflare cron trigger, free) and a welcome for new members. Both written fresh by the AI. | Cloudflare Workers |
-| **Health dashboard** (`src/health.js`, `src/events.js`) | `https://<your-subdomain>.workers.dev/dashboard`: bot status, Telegram queue, reply times, failures, AI model checks. Every reply is timed in `bot_events` (no message text). | Cloudflare Workers + D1 |
+| **Health dashboard** (`src/health.js`, `src/dashboard.js`, `src/events.js`, `src/alerts.js`) | `https://<your-subdomain>.workers.dev/dashboard`: bot status, Telegram queue, reply times, failures, AI model checks. Every reply is timed in `bot_events` (no message text). | Cloudflare Workers + D1 |
 | **Secrets** | Bot token, Groq key, Gemini key, webhook secret, dashboard key, stored encrypted in Cloudflare, **never in this repo**. | `wrangler secret` |
 
 ### When does the bot reply?
@@ -127,13 +127,18 @@ witty-bot/
 │   ├── greetings.js  # Midnight birthday wishes + new-member welcomes
 │   ├── telegram.js   # Telegram API helper + the "/" command menu
 │   ├── events.js     # Timing record of every reply (for the dashboard)
-│   ├── health.js     # /dashboard page + /api/health checks
+│   ├── health.js     # /api/health checks and statistics
+│   ├── dashboard.js  # HUNT's BOTS dashboard page (Material Design 3)
+│   ├── alerts.js     # Telegram alerts when health changes (cron every 10 min)
 │   ├── persona.js    # The bot's personality rules
 │   └── examples.js   # ✏️ Meme bank + example replies (edit this to teach it your humour)
 ├── migrations/
 │   ├── 0001_chat_memory.sql  # D1 table for chat memory
 │   ├── 0002_members.sql      # D1 table for nicknames + birthdays
-│   └── 0003_bot_events.sql   # D1 table for reply timings (dashboard)
+│   ├── 0003_bot_events.sql   # D1 table for reply timings (dashboard)
+│   └── 0004_settings.sql     # D1 key/value table (alert state)
+├── docs/
+│   └── DASHBOARD.md  # HUNT's BOTS dashboard guide
 ├── test/
 │   └── test.mjs      # Offline tests: fake Telegram + AI, real SQLite with the migrations
 ├── wrangler.toml     # Cloudflare config: models, D1 binding, midnight cron (no secrets)
@@ -205,7 +210,9 @@ Add the bot to the group and send `em chestunnav ra @YourBot`.
 
 ---
 
-## Health dashboard
+## Health dashboard: HUNT's BOTS
+
+📘 **Full guide:** [docs/DASHBOARD.md](docs/DASHBOARD.md) (KPIs, severity model, alerting, runbook, security, configuration).
 
 Open `https://<your-subdomain>.workers.dev/dashboard` and enter your dashboard key (saved in that browser).
 
@@ -213,7 +220,9 @@ Open `https://<your-subdomain>.workers.dev/dashboard` and enter your dashboard k
 2. Optional: watch other bots too: `npx.cmd wrangler secret put MONITOR_BOT_TOKENS` (comma-separated bot tokens).
 3. The page shows: overall status with reasons, replies sent / failed / **cut off**, median and slowest reply time,
    Telegram delivery delay, each bot's webhook queue and last error, which AI model answered, database and birthday-job status.
-4. **Test AI models now** sends a one-word prompt to every model in the chain and shows its time (uses a tiny bit of free quota).
+4. **Run live probe** sends a one-word prompt to every model in the chain and shows its time (uses a tiny bit of free quota).
+5. Also: 7-day availability, daily volume trend, engagement heatmap (IST), community stats, incident log, CSV export, light/dark theme.
+6. Optional Telegram alerts: `npx.cmd wrangler secret put ALERT_CHAT_ID` (your Telegram user id). Checked every 10 min; you get a DM only when health changes.
 
 "Cut off" means Cloudflare stopped the work before the reply was sent. Cloudflare allows ~30 s of background work after
 the webhook is answered, so every AI call has a 9 s limit (`LLM_TIMEOUT_MS`) and falls back to the next model.
@@ -275,3 +284,4 @@ requests per day, far more than one group chat needs.
 | 2026-12-13 | **Model chain:** Gemini Flash → Flash-Lite → Groq (Gemini tested best for romanized Telugu), plus a "typing…" indicator |
 | 2026-12-13 | **Nicknames + birthdays:** `/nick`, `/birthday`, `/birthdays`, `/forgetme` (admins can set them for others), nicknames used in replies, AI-written birthday wishes at 00:00 IST via cron, new-member welcomes, commands in the `/` menu. Tests now run on real SQLite. |
 | 2026-12-14 | **Latency fix + health dashboard:** Gemini Flash (free tier) took 60–110 s, past Cloudflare's ~30 s background limit, so replies were silently dropped. Now Flash-Lite first (~1 s), 9 s timeout per AI call with fallback to Groq, context reads/typing/saving run in parallel. New `/dashboard` with reply timings, failures and bot checks. |
+| 2026-12-14 | **HUNT's BOTS dashboard v2:** Material Design 3 redesign, 7-day availability, volume trend, engagement heatmap, community insights, incident log, CSV export, light/dark + live controls, Telegram alerts on health change. Full guide in `docs/DASHBOARD.md`. |
