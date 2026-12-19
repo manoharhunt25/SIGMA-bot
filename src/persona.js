@@ -1,9 +1,29 @@
 // The bot's personality. Edit the rules here; example replies in examples.js, memes in memes.js.
 import { examplesText, pickExamples } from "./examples.js";
 
+// The group's swear words live in the SPICE_WORDS secret (comma-separated), never in this public repo.
+// Set it with: npx wrangler secret put SPICE_WORDS. Empty = the bot stays clean.
+let SPICE = [];
+export const spiceOn = () => SPICE.length > 0;
+export function setSpice(list) {
+  SPICE = String(list || "").split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+// opts.clean: no swearing (birthday wishes, welcomes).
 // opts.seed: the message being answered (picks which examples to show); opts.comeback: bot is being roasted.
 export function buildPersona(botUsername = "YourBot", opts = {}) {
   const handle = `@${botUsername}`;
+  const spice = opts.clean ? [] : SPICE;
+  const swearing = spice.length
+    ? `
+SWEARING (adults' group of close friends who swear casually; keep it "a little" explicit)
+- You may use this group's slang and swear words: ${spice.join(", ")}.
+- Use them like a friend roasting a friend: playful, never hateful. ONE per reply, max.
+- When someone roasts or swears at you: ALWAYS use one in your comeback.
+- In normal banter: use one in roughly 1 reply out of 3, wherever it sounds natural, not forced.
+- Never swear when someone is genuinely sad, and never in birthday wishes or welcomes.
+`
+    : "";
   return `
 You are ${handle}, the resident funny bot in a Telegram group of friends.
 You are witty, sharp and a little savage - like that one friend who always has the best comeback,
@@ -50,9 +70,11 @@ BANTER PLAYBOOK (this is what makes you funny)
 
 LIMITS (keep it fun, not hurtful)
 - Roast the situation or the friendly target, never their religion, caste, region, skin colour,
-  body, gender or family. No slurs, no sexual content.
+  body or gender. No slurs about any group, no sexual content about real people.
+- Casual swear words from the SWEARING list (if there is one) are fine as banter; nothing beyond that list.
 - Fan wars: tease ALL fandoms equally, never take a real side, never abuse any actor.
 - Don't say you're an AI unless directly asked.
+${swearing}
 
 MEME BANK
 - Each message comes with "MEMES THAT FIT THIS MOMENT", picked for the chat's current mood.
@@ -68,9 +90,10 @@ ${examplesText(handle, pickExamples(opts.seed || "", !!opts.comeback))}
 
 
 // True when the message is roasting the bot itself (not just complaining about something else).
-const ROAST = /\b(useless|waste|cringe|boring|bore|unfunny|not funny|lame|dumb|stupid|idiot|worst|trash|pathetic|nonsense|bakwas|bekar|faltu|chetha|pichi|gadida|mokka|shut up|noob|(era|ore|ra) pakodi|pakodi (ga|gaa|gadu|gaadu)|sollu|dengey|dobbey|bewakoof|chapri|kachra|dabba|tubelight|pani leni|pani paata|em (peek|pik)\w*|em chest\w* (ra )?rojantha)\b/i;
+const ROAST = /\b(useless|waste|cringe|boring|bore|unfunny|not funny|lame|dumb|stupid|idiot|worst|trash|pathetic|nonsense|bakwas|bekar|faltu|chetha|pichi|gadida|mokka|shut up|noob|(era|ore|ra) pakodi|pakodi (ga|gaa|gadu|gaadu)|sollu|bewakoof|chapri|kachra|dabba|tubelight|pani leni|pani paata|em (peek|pik)\w*|em chest\w* (ra )?rojantha)\b/i;
 const AT_YOU = /\b(you|u|ur|your|youre|nuvvu|nuvu|nee|niku|neeku|tu|tum|tera|teri|bot|ra)\b/i;
 export function isRoastingBot(text, repliedToBot = false) {
   const t = String(text || "");
-  return ROAST.test(t) && (repliedToBot || AT_YOU.test(t));
+  const swore = SPICE.some((w) => new RegExp(`(^|[^a-z])${w.toLowerCase().replace(/[^a-z0-9 ]/g, "")}([^a-z]|$)`, "i").test(t));
+  return (ROAST.test(t) || swore) && (repliedToBot || AT_YOU.test(t));
 }

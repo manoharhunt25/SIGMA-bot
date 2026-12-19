@@ -430,6 +430,15 @@ env.ALERT_CHAT_ID = savedAlert;
   assert.equal(pickExamples("x", true).filter((e) => e.kind === "roast").length, 3, "comebacks favoured when roasted");
   assert.notDeepEqual(pickExamples("biryani"), pickExamples("exam tomorrow"), "examples vary per message");
   assert.match(buildPersona("b"), /BANTER PLAYBOOK/);
+  // Swear words come only from the SPICE_WORDS secret (placeholders here), never from the code.
+  const { setSpice } = await import("../src/persona.js");
+  assert.doesNotMatch(buildPersona("b"), /SWEARING \(/, "clean when no secret is set");
+  setSpice("zonk, bleep word");
+  assert.match(buildPersona("b"), /zonk, bleep word/);
+  assert.doesNotMatch(buildPersona("b", { clean: true }), /zonk/, "birthday wishes stay clean");
+  assert.ok(isRoastingBot("zonk", true) && isRoastingBot("nuvvu bleep word ra"), "their swear words aimed at the bot trigger comebacks");
+  assert.ok(!isRoastingBot("zonkers party tonight"), "whole words only");
+  setSpice("");
   calls.length = 0;
   await send(mention("@funny_bot you are the most boring bot"));
   const ai = calls.find((c) => c.url.includes("groq"));

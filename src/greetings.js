@@ -6,7 +6,7 @@ import { tg, escapeHtml } from "./telegram.js";
 import { recordCalls } from "./usage.js";
 
 function persona(env) {
-  return buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""));
+  return buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""), { clean: true });
 }
 
 async function write(env, instruction, fallback, stats = {}) {

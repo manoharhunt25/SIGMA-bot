@@ -2,7 +2,7 @@
 // Replies only when @mentioned or when someone replies to one of its messages.
 // Remembers the last few group messages (Cloudflare D1) so it understands the context.
 
-import { buildPersona, isRoastingBot } from "./persona.js";
+import { buildPersona, isRoastingBot, setSpice, spiceOn } from "./persona.js";
 import { pickMemes, memesText, MEMES, MOOD_WORDS } from "./memes.js";
 import { parseBatch, tagMemes, addMemes, listMemes, removeMeme, customMemes, builtInCount, MAX_BATCH } from "./meme-store.js";
 import { MEMORY } from "./memory.js";
@@ -21,6 +21,7 @@ const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
 
 export default {
   async fetch(request, env, ctx) {
+    setSpice(env.SPICE_WORDS);
     env = cleanEnv(env);
     const url = new URL(request.url);
 
@@ -384,7 +385,7 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
   }
 
   if (isRoastingBot(userText, quoted?.from?.username?.toLowerCase() === botName)) {
-    parts.push(`COMEBACK MODE: ${who} is roasting YOU. Don't apologise or get defensive. Hit back harder but playful, using something specific they said or did in the chat. 1-2 lines.`);
+    parts.push(`COMEBACK MODE: ${who} is roasting YOU. Don't apologise or get defensive. Hit back harder but playful, using something specific they said or did in the chat. ONE line.${spiceOn() ? " Use one word from your SWEARING list in it." : ""}`);
   }
   parts.push(`NOW REPLY TO ${who}:\n${userText}`);
   return [
