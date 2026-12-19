@@ -3,6 +3,7 @@ import { buildPersona } from "./persona.js";
 import { askLLM } from "./llm.js";
 import { MEMBERS, istToday } from "./members.js";
 import { tg, escapeHtml } from "./telegram.js";
+import { recordCalls } from "./usage.js";
 
 function persona(env) {
   return buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""));
@@ -24,13 +25,16 @@ export async function wishBirthdays(env, now = new Date()) {
   const people = await MEMBERS.birthdaysOn(env.DB, today.dates, today.year);
   for (const p of people) {
     const name = p.nickname || p.display_name;
+    const st = {};
     const wish = await write(
       env,
       `Today is ${name}'s birthday (real name: ${p.display_name}). Write a birthday wish for them for the group chat: ` +
         `2-3 short lines, funny and warm, with a TFI/Bollywood-style flourish, in a natural English/Telugu/Hindi mix ` +
         `(romanized). Address them as "${name}". Don't put their name at the very start; it is added for you.`,
       `Happy birthday ra! 🎉 Ee year nee life lo full blockbuster, zero flops. Thaggedhe Le! 🎂`,
+      st,
     );
+    await recordCalls(env.DB, st.calls, "birthday");
     const mention = `<a href="tg://user?id=${p.user_id}">${escapeHtml(name)}</a>`;
     const sent = await tg(env, "sendMessage", { chat_id: p.chat_id, text: `🎂 ${mention} ${escapeHtml(wish)}`, parse_mode: "HTML" });
     if (sent?.ok) await MEMBERS.markWished(env.DB, p.chat_id, p.user_id, today.year);

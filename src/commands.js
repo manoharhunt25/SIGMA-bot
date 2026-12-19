@@ -1,9 +1,10 @@
-// /nick, /birthday, /birthdays, /forgetme. Members set their own details; a group admin can
+// /nick, /birthday, /birthdays, /forgetme, /meme, /unmeme, /memes. Members set their own details; a group admin can
 // set them for someone else by replying to that person's message with the command.
 import { MEMBERS, parseBirthday, formatBirthday, upcoming } from "./members.js";
 import { tg } from "./telegram.js";
+import { parseLine, tagMemes, addMemes, countToday, findMeme, removeMeme, listMemes, builtInCount, DAILY_LIMIT } from "./meme-store.js";
 
-const KNOWN = new Set(["nick", "birthday", "birthdays", "forgetme"]);
+const KNOWN = new Set(["nick", "birthday", "birthdays", "forgetme", "meme", "unmeme", "memes"]);
 
 // Returns the command name if this message is one of our commands, else null.
 export function parseCommand(msg, botName) {
@@ -61,6 +62,39 @@ export async function handleCommand(msg, env, { cmd, arg }, displayName) {
   if (cmd === "forgetme") {
     const gone = await MEMBERS.forget(env.DB, chatId, me.id);
     return reply(gone ? "Deleted ✅ Nee nickname, birthday anni marchipoyanu." : "Nothing saved for you here anyway 🙂");
+  }
+
+  const isAdmin = async () => {
+    const st = (await tg(env, "getChatMember", { chat_id: chatId, user_id: msg.from.id }))?.result?.status;
+    return st === "creator" || st === "administrator";
+  };
+
+  // /meme <line> [- when to use it], or reply to a funny message with just /meme.
+  if (cmd === "meme") {
+    const raw = arg || (msg.reply_to_message?.text && !msg.reply_to_message.from?.is_bot ? msg.reply_to_message.text : "");
+    const item = parseLine(raw);
+    if (item.line.length < 2) {
+      return reply("Usage: /meme Thaggedhe Le - when someone refuses to back down\nOr reply to a funny message with /meme to save it 😎");
+    }
+    if ((await countToday(env.DB, me.id)) >= DAILY_LIMIT) return reply(`Daily limit reached (${DAILY_LIMIT} memes) 😅 Repu inka add cheyyi.`);
+    const [tagged] = await tagMemes(env, [item]);
+    const { added, skipped } = await addMemes(env.DB, [tagged], { id: me.id, name: me.name, chatId });
+    if (!added.length) return reply(`Already know this one 😏 (${skipped[0]?.why || "duplicate"})`);
+    return reply(`Meme saved ✅ "${tagged.line}"\n🎬 ${tagged.source} · 🏷️ ${tagged.moods.join(", ")}\nI'll use it when the chat is in that mood 😎`);
+  }
+
+  if (cmd === "unmeme") {
+    const found = arg ? await findMeme(env.DB, arg) : null;
+    if (!found) return reply("Not found 🤔 Usage: /unmeme <the meme line, or its first few words>. Built-in memes can only be removed in the code.");
+    if (found.added_by !== me.id && !(await isAdmin())) return reply("Only the person who added it, or a group admin, can remove it 🙂");
+    await removeMeme(env.DB, found.id);
+    return reply(`Removed 🗑️ "${found.line}"`);
+  }
+
+  if (cmd === "memes") {
+    const mine = await listMemes(env.DB, 500);
+    const last = mine.slice(0, 5).map((m) => `• ${m.line}${m.added_by_name ? ` (by ${m.added_by_name})` : ""}`);
+    return reply(`🎬 Meme bank: ${builtInCount + mine.length} total (${builtInCount} built-in + ${mine.length} added by you all)${last.length ? `\n\nLatest:\n${last.join("\n")}` : ""}\n\nAdd one: /meme <line> - <when to use it>`);
   }
 
   if (cmd === "birthdays") {

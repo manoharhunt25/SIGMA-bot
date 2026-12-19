@@ -3,6 +3,11 @@ main = "src/index.js"
 compatibility_date = "2025-01-01"
 
 # Crons: birthday wishes every day at 18:30 UTC = 00:00 IST; health alert check every 10 minutes.
+# Smart Placement: runs the Worker near what it talks to most (the D1 database, the AI APIs),
+# so each database read doesn't cross an ocean. Free.
+[placement]
+mode = "smart"
+
 [triggers]
 crons = ["30 18 * * *", "*/10 * * * *"]
 
@@ -11,10 +16,13 @@ crons = ["30 18 * * *", "*/10 * * * *"]
 #   npx wrangler deploy --var BOT_USERNAME:YourBotUsername
 BOT_USERNAME = "YourBotUsername"
 # Gemini models, tried in order (if the GEMINI_API_KEY secret is set). Comma-separated.
-# Flash-Lite answers in ~1 s. Gemini Flash's free tier took 60-110 s or returned 429 in testing (Dec 2026),
-# which blew past Cloudflare's ~30 s background limit, so it isn't used. See https://ai.google.dev/gemini-api/docs/models
-GEMINI_MODEL = "gemini-flash-lite-latest"
-# Groq model (fallback when Gemini is rate-limited or not set up). See https://console.groq.com/docs/models
+# Picked with the model lab (/api/lab) on real group roasts, Dec 2026: 3.5 Flash-Lite was the funniest
+# and made sense in Telugu (~0.9 s). 3.1 Flash-Lite is a second pool of free quota.
+# Gemini 3.5 Flash was funnier still but took 15-20 s, too slow for chat.
+GEMINI_MODEL = "gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+# Which provider goes first. Gemini first for wit; Groq is the fast backup when Gemini is busy or out of quota.
+AI_ORDER = "gemini,groq"
+# Groq model (backup: fastest, but its Telugu jokes were weaker in the lab). See https://console.groq.com/docs/models
 GROQ_MODEL = "openai/gpt-oss-120b"
 
 # Secrets (set with `npx wrangler secret put <NAME>`, never written here):
@@ -26,3 +34,8 @@ binding = "DB"
 database_name = "witty-bot-db"
 database_id = "a7cfd429-3d1a-4456-9c1f-193aefff32a2"
 migrations_dir = "migrations"
+
+# Keep the Worker's logs (free: Workers Logs, kept a few days) so past problems can be looked up later
+# in the Cloudflare dashboard -> Workers -> witty-bot -> Logs.
+[observability]
+enabled = true

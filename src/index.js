@@ -2,15 +2,18 @@
 // Replies only when @mentioned or when someone replies to one of its messages.
 // Remembers the last few group messages (Cloudflare D1) so it understands the context.
 
-import { buildPersona } from "./persona.js";
+import { buildPersona, isRoastingBot } from "./persona.js";
+import { pickMemes, memesText, MEMES, MOOD_WORDS } from "./memes.js";
+import { parseBatch, tagMemes, addMemes, listMemes, removeMeme, customMemes, builtInCount, MAX_BATCH } from "./meme-store.js";
 import { MEMORY } from "./memory.js";
-import { askLLM } from "./llm.js";
+import { askLLM, callProvider, usageRow, PROVIDERS } from "./llm.js";
 import { MEMBERS, istToday } from "./members.js";
 import { parseCommand, handleCommand } from "./commands.js";
 import { wishBirthdays, welcome } from "./greetings.js";
 import { tg, COMMANDS } from "./telegram.js";
 import { EVENTS } from "./events.js";
-import { healthReport, DASHBOARD_HTML } from "./health.js";
+import { recordCalls, usageReport } from "./usage.js";
+import { healthReport, DASHBOARD_HTML, chainModels } from "./health.js";
 import { checkAndAlert, sendAlert } from "./alerts.js";
 
 const BIRTHDAY_CRON = "30 18 * * *";
@@ -62,7 +65,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/dashboard") {
       return new Response(DASHBOARD_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     }
-    if (url.pathname === "/api/health" || url.pathname === "/api/alert-test") {
+    if (url.pathname === "/api/health" || url.pathname === "/api/alert-test" || url.pathname === "/api/usage" || url.pathname.startsWith("/api/memes") || url.pathname === "/api/lab") {
       const key = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
       const want = env.DASHBOARD_KEY || env.WEBHOOK_SECRET;
       if (!want || key !== want) return new Response("Forbidden", { status: 403 });
@@ -71,6 +74,13 @@ export default {
         if (!env.ALERT_CHAT_ID) return Response.json({ ok: false, error: "ALERT_CHAT_ID is not set" });
         const sent = await sendAlert(env, await healthReport(env, { light: true }), true);
         return Response.json({ ok: !!sent?.ok, error: sent?.ok ? null : sent?.description || "send failed" });
+      }
+      if (url.pathname.startsWith("/api/memes")) return memesApi(request, url, env);
+      if (url.pathname === "/api/lab") return labApi(request, env);
+      if (url.pathname === "/api/usage") {
+        // Light endpoint for the live quota widget (polled every 15 s while the dashboard is open).
+        const report = await usageReport(env, chainModels(env));
+        return new Response(JSON.stringify(report), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
       }
       const report = await healthReport(env, { probe: url.searchParams.get("probe") === "1" });
       return new Response(JSON.stringify(report), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -103,10 +113,98 @@ export default {
   },
 };
 
+// Dashboard meme bank: GET list · POST /api/memes/tag {text} (AI preview) · POST {items} save · DELETE ?id=
+// Model lab (dashboard key only): replays a real chat moment on several models side by side, to
+// compare which one is funniest. POST { text: "start of a real message", models: ["groq:<model>", "gemini:<model>"] }.
+async function labApi(request, env) {
+  if (request.method !== "POST" || !env.DB) return Response.json({ error: "POST with a database" }, { status: 400 });
+  const body = await request.json().catch(() => ({}));
+  if (body.list) {
+    // Which models each provider offers this key right now (free model names change often).
+    const out = {};
+    for (const [name, p] of Object.entries(PROVIDERS)) {
+      const key = p.key(env);
+      if (!key) continue;
+      const r = await fetch(p.url.replace(/chat\/completions$/, "models"), { headers: { authorization: `Bearer ${key}` } }).catch(() => null);
+      const j = r ? await r.json().catch(() => ({})) : {};
+      out[name] = (j.data || []).map((m) => String(m.id).replace(/^models\//, "")).sort();
+    }
+    return Response.json(out);
+  }
+  const prefix = String(body.text || "").slice(0, 60);
+  const target = (await env.DB.prepare("SELECT * FROM messages WHERE is_bot = 0 AND text LIKE ?1 ORDER BY id DESC LIMIT 1").bind(prefix + "%").all()).results?.[0];
+  if (!target) return Response.json({ error: "message not found" }, { status: 404 });
+  const hist = (await env.DB.prepare("SELECT user_name, is_bot, reply_to_name, text FROM messages WHERE chat_id = ?1 AND thread_id IS ?2 AND id < ?3 ORDER BY id DESC LIMIT 25").bind(target.chat_id, target.thread_id, target.id).all()).results.reverse();
+  const people = await MEMBERS.list(env.DB, target.chat_id);
+  const botName = (env.BOT_USERNAME || "YourBot").replace(/^@/, "").toLowerCase();
+  const lastBot = [...hist].reverse().find((h) => h.is_bot);
+  const repliedToBot = target.reply_to_name === "YOU (the bot)" || /bot/i.test(target.reply_to_name || "");
+  const msg = { from: { first_name: target.user_name }, chat: { id: target.chat_id, type: "supergroup" }, text: target.text, reply_to_message: repliedToBot && lastBot ? { text: lastBot.text, from: { username: botName } } : undefined };
+  const userText = cleanText(target.text, botName);
+  const persona = buildPersona(botName, { seed: userText, comeback: isRoastingBot(userText, repliedToBot) });
+  const messages = buildMessages(msg, userText, botName, hist, persona, people, await customMemes(env.DB));
+  const models = (Array.isArray(body.models) ? body.models : []).slice(0, 8);
+  const results = await Promise.all(models.map(async (id) => {
+    const [name, ...rest] = String(id).split(":");
+    if (!PROVIDERS[name]) return { id, error: "unknown provider" };
+    const t = Date.now();
+    const r = await callProvider(name, env, messages, rest.join(":"), 20000);
+    return { id, ms: Date.now() - t, text: r.text || null, error: r.text ? null : String(r.error).slice(0, 200), row: usageRow(name, rest.join(":"), r, Date.now() - t) };
+  }));
+  await recordCalls(env.DB, results.filter((r) => r.row).map((r) => r.row), "lab");
+  return Response.json({ message: target.text, comeback: isRoastingBot(userText, repliedToBot), results: results.map(({ row, ...r }) => r) });
+}
+
+async function memesApi(request, url, env) {
+  const json = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  if (!env.DB) return json({ error: "Database not configured" }, 500);
+  try {
+    if (request.method === "GET") {
+      const items = await listMemes(env.DB, 500);
+      return json({ builtIn: builtInCount, added: items.length, items });
+    }
+    if (request.method === "POST" && url.pathname === "/api/memes/tag") {
+      const body = await request.json().catch(() => ({}));
+      const lines = parseBatch(body.text);
+      if (!lines.length) return json({ error: "Paste at least one meme, one per line" }, 400);
+      return json({ items: await tagMemes(env, lines), max: MAX_BATCH });
+    }
+    if (request.method === "POST") {
+      const body = await request.json().catch(() => ({}));
+      const items = (Array.isArray(body.items) ? body.items : []).slice(0, MAX_BATCH);
+      if (!items.length) return json({ error: "Nothing to save" }, 400);
+      // Re-check the tags server-side: only known moods/languages, sane lengths.
+      const safe = await tagMemes({ ...env, GEMINI_API_KEY: "", GROQ_API_KEY: "" }, items.map((i) => ({ line: String(i.line || "").slice(0, 200), when: String(i.when || "") }))).then((g) =>
+        g.map((x, n) => ({ ...x, ...sanitize(items[n], x) })),
+      );
+      const r = await addMemes(env.DB, safe.filter((x) => x.line.length >= 2), { name: "dashboard" });
+      return json({ added: r.added.length, skipped: r.skipped });
+    }
+    if (request.method === "DELETE") {
+      const id = Number(url.searchParams.get("id"));
+      if (!id) return json({ error: "id required" }, 400);
+      return json({ removed: await removeMeme(env.DB, id) });
+    }
+    return json({ error: "Method not allowed" }, 405);
+  } catch (e) {
+    return json({ error: String(e).slice(0, 200) }, 500);
+  }
+}
+function sanitize(item, base) {
+  const known = new Set(Object.keys(MOOD_WORDS));
+  const moods = String(Array.isArray(item.moods) ? item.moods.join(" ") : item.moods || "").toLowerCase().split(/[\s,]+/).filter((m, i, a) => known.has(m) && a.indexOf(m) === i).slice(0, 4);
+  return {
+    source: String(item.source || base.source).slice(0, 60),
+    lang: ["te", "hi", "en", "any"].includes(item.lang) ? item.lang : base.lang,
+    moods: moods.length ? moods : base.moods,
+    when: String(item.when || base.when).slice(0, 120),
+  };
+}
+
 // Secrets pasted on Windows can carry a stray line break; strip it.
 function cleanEnv(env) {
   const out = { ...env };
-  for (const k of ["TELEGRAM_BOT_TOKEN", "GROQ_API_KEY", "GEMINI_API_KEY", "WEBHOOK_SECRET", "BOT_USERNAME", "GROQ_MODEL", "GEMINI_MODEL", "DASHBOARD_KEY", "MONITOR_BOT_TOKENS", "ALERT_CHAT_ID", "DASHBOARD_URL"]) {
+  for (const k of ["TELEGRAM_BOT_TOKEN", "GROQ_API_KEY", "GEMINI_API_KEY", "WEBHOOK_SECRET", "BOT_USERNAME", "GROQ_MODEL", "GEMINI_MODEL", "DASHBOARD_KEY", "MONITOR_BOT_TOKENS", "ALERT_CHAT_ID", "DASHBOARD_URL", "GEMINI_LIMITS", "GROQ_LIMITS", "AI_ORDER"]) {
     if (typeof out[k] === "string") out[k] = out[k].trim();
   }
   return out;
@@ -163,17 +261,20 @@ export async function handleUpdate(update, env, received = Date.now()) {
       action: "typing",
       ...(msg.is_topic_message ? { message_thread_id: msg.message_thread_id } : {}),
     }).catch(() => {});
-    const [history, people] = await Promise.all([
+    const [history, people, added] = await Promise.all([
       isGroup ? MEMORY.recent(env.DB, msg.chat.id, threadId) : [],
       isGroup ? MEMBERS.list(env.DB, msg.chat.id) : [],
+      customMemes(env.DB),
     ]);
     // Save this message (after reading history, so it isn't listed twice) while the AI thinks.
     const saving = isGroup ? MEMORY.save(env.DB, userRow) : null;
     console.log(JSON.stringify({ replyingIn: msg.chat?.type, chatId: msg.chat?.id, thread: threadId, history: history.length, deliveryMs }));
 
     const userText = cleanText(msg.text, botName);
-    const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""));
-    const replyText = await askLLM(env, buildMessages(msg, userText, botName, history, persona, people), stats);
+    const comeback = isRoastingBot(userText, msg.reply_to_message?.from?.username?.toLowerCase() === botName);
+    const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""), { seed: userText, comeback });
+    if (comeback) stats.note = "comeback mode";
+    const replyText = await askLLM(env, buildMessages(msg, userText, botName, history, persona, people, added), stats);
     await Promise.all([typing, saving]);
     if (!replyText) {
       stats.note = "no AI answered";
@@ -216,7 +317,7 @@ async function track(env, kind, msg, deliveryMs, received, work) {
     stats.note = String(e).slice(0, 200);
     console.error(kind, "failed", e);
   }
-  await EVENTS.finish(env.DB, id, { ...stats, ok, totalMs: Date.now() - received });
+  await Promise.all([EVENTS.finish(env.DB, id, { ...stats, ok, totalMs: Date.now() - received }), recordCalls(env.DB, stats.calls, "reply")]);
 }
 
 export function displayName(user) {
@@ -245,7 +346,7 @@ export function cleanText(text, botName) {
 }
 
 // Builds the prompt: persona + recent group chat + the message to answer.
-export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName), people = []) {
+export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName), people = [], addedMemes = []) {
   const nickOf = new Map(people.filter((p) => p.nickname).map((p) => [p.user_id, p.nickname]));
   const realName = displayName(msg.from);
   const who = nickOf.has(msg.from?.id) ? `${realName} (nickname: ${nickOf.get(msg.from.id)})` : realName;
@@ -264,7 +365,9 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
   if (history.length) {
     const lines = history.map((h) => {
       const to = h.reply_to_name ? ` (replying to ${h.reply_to_name})` : "";
-      return `[${h.user_name}${to}]: ${h.text}`;
+      // Long pastes are trimmed: the gist is enough for context and saves tokens.
+      const t = h.text.length > 300 ? h.text.slice(0, 300) + "…" : h.text;
+      return `[${h.user_name}${to}]: ${t}`;
     });
     parts.push(`RECENT GROUP CHAT (oldest first, for context):\n${lines.join("\n")}`);
   }
@@ -275,6 +378,14 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
     parts.push(`${who} is replying to this message from ${qWho}:\n"${quoted.text}"`);
   }
 
+  const picked = pickMemes(userText, [...history.slice(-8).map((h) => h.text), quoted?.text || ""], 3, addedMemes.length ? [...MEMES, ...addedMemes] : MEMES);
+  if (picked.memes.length) {
+    parts.push(`MEMES THAT FIT THIS MOMENT (mood: ${picked.moods.slice(0, 3).join(", ")}; optional - usually skip, use one only if it lands perfectly):\n${memesText(picked)}`);
+  }
+
+  if (isRoastingBot(userText, quoted?.from?.username?.toLowerCase() === botName)) {
+    parts.push(`COMEBACK MODE: ${who} is roasting YOU. Don't apologise or get defensive. Hit back harder but playful, using something specific they said or did in the chat. 1-2 lines.`);
+  }
   parts.push(`NOW REPLY TO ${who}:\n${userText}`);
   return [
     { role: "system", content: persona },

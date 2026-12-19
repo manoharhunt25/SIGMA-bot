@@ -2,20 +2,30 @@
 // Checks: each Telegram bot (webhook queue, last delivery error), the D1 database, reply timings
 // and failures from bot_events, the birthday job, and (on demand) each AI model.
 import { EVENTS } from "./events.js";
-import { PROVIDERS, ORDER, callProvider } from "./llm.js";
+import { PROVIDERS, order, callProvider, usageRow } from "./llm.js";
+import { recordCalls, usageReport } from "./usage.js";
 import { istToday, upcoming, formatBirthday } from "./members.js";
 export { DASHBOARD_HTML } from "./dashboard.js";
 
 const DAY = 24 * 60 * 60 * 1000;
 const CUT_OFF_AFTER = 60 * 1000; // a reply still "running" after this was cut off by Cloudflare
 
-async function tgCall(token, method) {
-  try {
-    const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, { signal: AbortSignal.timeout(5000) });
-    return await r.json();
-  } catch (e) {
-    return { ok: false, description: String(e) };
+// One retry on a network error or timeout, so a single slow call from Cloudflare to Telegram isn't
+// reported as an outage. A real outage fails both tries.
+async function tgCall(token, method, tries = 2) {
+  for (let i = 1; ; i++) {
+    try {
+      const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, { signal: AbortSignal.timeout(5000) });
+      return await r.json();
+    } catch (e) {
+      if (i >= tries) return { ok: false, description: (e?.name === "TimeoutError" ? "Telegram API timed out" : String(e)) + ` (${tries} tries)` };
+    }
   }
+}
+
+// The AI models in failover order, for the usage widget.
+export function chainModels(env) {
+  return order(env).flatMap((n) => (PROVIDERS[n].key(env) ? PROVIDERS[n].models(env).map((model) => ({ provider: n, model })) : []));
 }
 
 // Never returns tokens; only public facts about each bot.
@@ -52,7 +62,8 @@ async function checkDB(env) {
 async function probeAI(env) {
   const messages = [{ role: "user", content: "Reply with just the word: ok" }];
   const jobs = [];
-  for (const name of ORDER) {
+  const probeCalls = [];
+  for (const name of order(env)) {
     const p = PROVIDERS[name];
     for (const model of p.models(env)) {
       jobs.push(
@@ -60,12 +71,53 @@ async function probeAI(env) {
           if (!p.key(env)) return { provider: name, model, ok: false, error: "no key" };
           const t = Date.now();
           const r = await callProvider(name, env, messages, model);
+          probeCalls.push(usageRow(name, model, r, Date.now() - t));
           return { provider: name, model, ok: !!r.text, ms: Date.now() - t, status: r.status ?? 200, error: r.error ? String(r.error).slice(0, 120) : null };
         })(),
       );
     }
   }
-  return Promise.all(jobs);
+  const results = await Promise.all(jobs);
+  await recordCalls(env.DB, probeCalls, "probe");
+  return results;
+}
+
+// Scheduled health checks (every 10 min) for the last 7 days: an uptime timeline plus outage periods,
+// so a problem stays visible on the dashboard after it clears.
+async function uptime(env, now) {
+  try {
+    const { results } = await env.DB.prepare("SELECT ts, status, problems, alerted FROM health_checks WHERE ts >= ?1 ORDER BY ts").bind(now - 7 * DAY).all();
+    const checks = (results || []).map((c) => ({ ts: c.ts, status: c.status, alerted: !!c.alerted, problems: c.problems ? JSON.parse(c.problems) : [] }));
+    const bad = (c) => c.status === "serious" || c.status === "critical";
+    const outages = [];
+    let cur = null;
+    for (const c of checks) {
+      if (bad(c)) {
+        if (!cur) cur = { start: c.ts, end: null, level: c.status, reasons: new Set(), checks: 0, alerted: false };
+        cur.checks++;
+        if (rank[c.status] > rank[cur.level]) cur.level = c.status;
+        for (const p of c.problems) if (p.level === "serious" || p.level === "critical") cur.reasons.add(p.text);
+        cur.alerted ||= c.alerted;
+      } else if (cur) {
+        cur.end = c.ts;
+        outages.push(cur);
+        cur = null;
+      }
+    }
+    if (cur) outages.push(cur);
+    const span = (w) => {
+      const xs = checks.filter((c) => c.ts >= now - w);
+      return xs.length ? xs.filter((c) => !bad(c)).length / xs.length : null;
+    };
+    return {
+      checks: checks.map((c) => ({ ts: c.ts, status: c.status, problems: c.problems.map((p) => p.text).slice(0, 3) })),
+      outages: outages.reverse().slice(0, 20).map((o) => ({ ...o, reasons: [...o.reasons].slice(0, 4) })),
+      uptime24h: span(DAY),
+      uptime7d: span(7 * DAY),
+    };
+  } catch (e) {
+    return { error: String(e).slice(0, 120), checks: [], outages: [] };
+  }
 }
 
 const pct = (arr, q) => {
@@ -87,19 +139,35 @@ async function community(env) {
     const rows = members.results || [];
     const today = istToday();
     const next = upcoming(rows, today)[0];
-    let inDays = null;
-    if (next) {
-      const y = today.year;
-      const t = Date.UTC(y, today.month - 1, today.day);
-      let d = Date.UTC(y, next.bday_month - 1, next.bday_day);
-      if (d < t) d = Date.UTC(y + 1, next.bday_month - 1, next.bday_day);
-      inDays = Math.round((d - t) / DAY);
+    const daysTo = (m) => {
+      if (!m.bday_day || !m.bday_month) return null;
+      const t = Date.UTC(today.year, today.month - 1, today.day);
+      let d = Date.UTC(today.year, m.bday_month - 1, m.bday_day);
+      if (d < t) d = Date.UTC(today.year + 1, m.bday_month - 1, m.bday_day);
+      return Math.round((d - t) / DAY);
+    };
+    const inDays = next ? daysTo(next) : null;
+    // One entry per person (they may be in more than one group): keep the most complete row.
+    const best = new Map();
+    for (const r of rows) {
+      const score = (r.nickname ? 2 : 0) + (r.bday_day ? 1 : 0);
+      const cur = best.get(r.user_id);
+      if (!cur || score > cur.score) best.set(r.user_id, { ...r, score });
     }
+    const people = [...best.values()]
+      .map((r) => ({
+        name: r.display_name || "Unknown",
+        nickname: r.nickname || null,
+        birthday: r.bday_day ? formatBirthday(r.bday_day, r.bday_month) : null,
+        inDays: daysTo(r),
+      }))
+      .sort((a, b) => (a.inDays ?? 999) - (b.inDays ?? 999) || a.name.localeCompare(b.name));
     return {
       members: rows.length,
       nicknames: rows.filter((r) => r.nickname).length,
       birthdays: rows.filter((r) => r.bday_day).length,
       memoryMessages: memory.results?.[0]?.n ?? 0,
+      people,
       nextBirthday: next ? { name: next.nickname || next.display_name, date: formatBirthday(next.bday_day, next.bday_month), inDays } : null,
     };
   } catch (e) {
@@ -180,8 +248,24 @@ export async function healthReport(env, { probe = false, windowMs = DAY, light =
   if (summary.failed) problems.push(["serious", `${summary.failed} repl${summary.failed === 1 ? "y" : "ies"} failed`]);
   if (summary.p95 != null && summary.p95 > 15000) problems.push(["warning", `Slow replies: 95% take up to ${(summary.p95 / 1000).toFixed(1)} s`]);
   if (ai) for (const a of ai) if (!a.ok) problems.push(["warning", `AI ${a.model}: ${a.error || a.status}`]);
+  let usage = null;
+  if (db.ok) {
+    try {
+      usage = await usageReport(env, chainModels(env), now);
+      const m = usage.models;
+      const limitedNow = m.filter((x) => x.last429 && now - x.last429 < 15 * 60 * 1000);
+      if (m.length && limitedNow.length === m.length) problems.push(["serious", "Every AI model is rate-limited right now"]);
+      else for (const x of limitedNow) problems.push(["warning", `${x.model} hit its rate limit ${Math.round((now - x.last429) / 60000)} min ago`]);
+      for (const x of m) {
+        const top = x.meters.filter((k) => k.pct != null && k.pct >= 0.8).sort((a, b) => b.pct - a.pct)[0];
+        if (top && !limitedNow.includes(x)) problems.push(["warning", `${x.model}: ${Math.round(top.pct * 100)}% of its ${top.key.toUpperCase()} quota used`]);
+      }
+    } catch (e) {
+      usage = { error: String(e).slice(0, 120), models: [] };
+    }
+  }
   const status = problems.reduce((s, [lvl]) => (rank[lvl] > rank[s] ? lvl : s), "good");
-  const report = { generatedAt: now, status, problems: problems.map(([level, text]) => ({ level, text })), bots, db, summary };
+  const report = { generatedAt: now, status, problems: problems.map(([level, text]) => ({ level, text })), bots, db, summary, usage };
   if (light) return report;
 
   // 7-day daily trend (IST days) and a weekday x hour activity heatmap (IST).
@@ -201,17 +285,18 @@ export async function healthReport(env, { probe = false, windowMs = DAY, light =
     .slice(0, 20)
     .map((e) => ({ ts: e.ts, kind: e.kind, state: state(e), note: e.note, fallback: e.failed_attempts }));
   const birthday = events.find((e) => e.kind === "birthday_run") || null;
-  const [comm, alerts] = await Promise.all([db.ok ? community(env) : null, alertState(env)]);
+  const [comm, alerts, up] = await Promise.all([db.ok ? community(env) : null, alertState(env), db.ok ? uptime(env, now) : null]);
 
   return {
     ...report,
     ai,
-    models: ORDER.flatMap((n) => (PROVIDERS[n].key(env) ? PROVIDERS[n].models(env).map((m) => `${n}/${m}`) : [])),
+    models: order(env).flatMap((n) => (PROVIDERS[n].key(env) ? PROVIDERS[n].models(env).map((m) => `${n}/${m}`) : [])),
     daily,
     heat,
     incidents,
     community: comm,
     alerts,
+    uptime: up,
     birthday: birthday && { ts: birthday.ts, state: state(birthday), note: birthday.note },
     recent: events.slice(0, 200).map((e) => ({
       ts: e.ts,

@@ -1,10 +1,14 @@
-// AI providers. Tries Gemini first (if a key is set), then falls back to Groq.
+// AI providers. Tries Groq first, then falls back to Gemini (each only if its key is set).
 // Both are free tiers with daily/minute limits; the fallback keeps the bot replying
 // when one of them is rate-limited, slow or down.
 //
 // Every call has a timeout: Cloudflare stops background work ~30 s after Telegram's
 // webhook is answered, so a slow model must never eat the whole budget.
+import { readRateHeaders, readQuotaError } from "./usage.js";
+
 export const TIMEOUT_MS = 9000;
+// When a backup model is still left to try, give up on a slow one sooner so the reply isn't stuck.
+export const FAILOVER_TIMEOUT_MS = 5500;
 
 export const PROVIDERS = {
   gemini: {
@@ -26,11 +30,18 @@ export const PROVIDERS = {
   },
 };
 
-export const ORDER = ["gemini", "groq"];
+// Groq first: it answered in ~0.4 s vs Gemini's ~1.5 s (Dec 2026). Gemini takes over when Groq hits its limits.
+export const ORDER = ["groq", "gemini"];
+// Optional override: AI_ORDER = "gemini,groq" (wrangler var) to flip it back.
+export function order(env = {}) {
+  const custom = String(env.AI_ORDER || "").split(",").map((s) => s.trim()).filter((s) => PROVIDERS[s]);
+  return custom.length ? custom : ORDER;
+}
 
 // Calls one provider. Returns { text } on success or { error, status } on failure (status 0 = no
-// HTTP answer, e.g. timeout).
-export async function callProvider(name, env, messages, model = PROVIDERS[name].models(env)[0]) {
+// HTTP answer, e.g. timeout). Also returns usage info for the quota widget: tokensIn/tokensOut,
+// rate (live rate-limit headers, Groq) and quota (the limit named in a 429, Gemini).
+export async function callProvider(name, env, messages, model = PROVIDERS[name].models(env)[0], timeoutMs = TIMEOUT_MS) {
   const p = PROVIDERS[name];
   const key = p.key(env);
   if (!key) return { error: "no key", status: 0 };
@@ -39,29 +50,37 @@ export async function callProvider(name, env, messages, model = PROVIDERS[name].
       method: "POST",
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
       body: JSON.stringify({ model, messages, temperature: 0.9, max_tokens: 800, ...p.extra(model) }),
-      signal: AbortSignal.timeout(Number(env.LLM_TIMEOUT_MS) || TIMEOUT_MS),
+      signal: AbortSignal.timeout(Number(env.LLM_TIMEOUT_MS) || timeoutMs),
     });
-    if (!res.ok) return { error: (await res.text()).slice(0, 300), status: res.status };
+    const rate = readRateHeaders(res.headers);
+    if (!res.ok) {
+      const body = await res.text();
+      return { error: body.slice(0, 300), status: res.status, rate, quota: res.status === 429 ? readQuotaError(body) : null };
+    }
     const data = await res.json();
     const text = data.choices?.[0]?.message?.content?.trim();
-    return text ? { text, model } : { error: "empty reply", status: res.status };
+    const usage = { tokensIn: data.usage?.prompt_tokens ?? null, tokensOut: data.usage?.completion_tokens ?? null, rate };
+    return text ? { text, model, status: res.status, ...usage } : { error: "empty reply", status: res.status, ...usage };
   } catch (e) {
     return { error: e?.name === "TimeoutError" ? "timeout" : String(e), status: 0 };
   }
 }
 
 // Tries each provider in order; returns the first good reply.
-// Pass a `stats` object to get timing back: { provider, model, llmMs, attempts: [{ model, status, ms, error }] }.
+// Pass a `stats` object to get timing back: { provider, model, llmMs, attempts: [{ model, status, ms, error }],
+// calls: [...] (every call made, for quota tracking) }.
 export async function askLLM(env, messages, stats = {}) {
   let rateLimited = false;
   const started = Date.now();
   stats.attempts = [];
-  for (const name of ORDER) {
-    if (!PROVIDERS[name].key(env)) continue;
-    for (const model of PROVIDERS[name].models(env)) {
+  stats.calls = [];
+  const plan = order(env).filter((n) => PROVIDERS[n].key(env)).flatMap((name) => PROVIDERS[name].models(env).map((model) => [name, model]));
+  for (const [i, [name, model]] of plan.entries()) {
+    {
       const t = Date.now();
-      const r = await callProvider(name, env, messages, model);
+      const r = await callProvider(name, env, messages, model, i < plan.length - 1 ? FAILOVER_TIMEOUT_MS : TIMEOUT_MS);
       const ms = Date.now() - t;
+      stats.calls.push(usageRow(name, model, r, ms));
       if (r.text) {
         Object.assign(stats, { provider: name, model, llmMs: Date.now() - started });
         console.log(JSON.stringify({ answeredBy: name, model, ms }));
@@ -74,4 +93,8 @@ export async function askLLM(env, messages, stats = {}) {
   }
   stats.llmMs = Date.now() - started;
   return rateLimited ? "Arey, too many jokes at once 😵 Give me a minute, I'll be back." : null;
+}
+
+export function usageRow(provider, model, r, ms) {
+  return { ts: Date.now(), provider, model, ok: !!r.text, status: r.status ?? 0, ms, tokensIn: r.tokensIn ?? null, tokensOut: r.tokensOut ?? null, rate: r.rate || null, quota: r.quota || null };
 }

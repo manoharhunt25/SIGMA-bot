@@ -25,6 +25,7 @@ function testDB() {
     get rows() { return db.prepare("SELECT * FROM messages").all(); },
     members() { return db.prepare("SELECT * FROM members").all(); },
     events() { return db.prepare("SELECT * FROM bot_events ORDER BY id DESC").all(); },
+    q(sql) { return db.prepare(sql).all(); },
     raw(sql) { db.exec(sql); },
   };
 }
@@ -41,11 +42,14 @@ globalThis.fetch = async (url, opts) => {
       const keepAlive = setTimeout(() => {}, 5000); // Node doesn't wait on AbortSignal.timeout alone
       return new Promise((_, reject) => opts.signal.addEventListener("abort", () => (clearTimeout(keepAlive), reject(opts.signal.reason))));
     }
+    if (geminiStatus === 429) return new Response('[{"error":{"code":429,"details":[{"violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier","quotaValue":"20"}]}]}}]', { status: 429 });
     if (geminiStatus !== 200) return new Response('{"error":"quota"}', { status: geminiStatus });
-    return new Response(JSON.stringify({ choices: [{ message: { content: "Gemini joke ra 😎" } }] }));
+    return new Response(JSON.stringify({ choices: [{ message: { content: globalThis.AI_TEXT || "Gemini joke ra 😎" } }], usage: { prompt_tokens: 900, completion_tokens: 40 } }));
   }
   if (url.includes("groq")) {
-    return new Response(JSON.stringify({ choices: [{ message: { content: "Arey bhai, nuvvu genius ra 😂" } }] }));
+    return new Response(JSON.stringify({ choices: [{ message: { content: globalThis.AI_TEXT || "Arey bhai, nuvvu genius ra 😂" } }], usage: { prompt_tokens: 1000, completion_tokens: 60 } }), {
+      headers: { "x-ratelimit-limit-requests": "1000", "x-ratelimit-remaining-requests": "990", "x-ratelimit-reset-requests": "2m59.5s", "x-ratelimit-limit-tokens": "8000", "x-ratelimit-remaining-tokens": "6940", "x-ratelimit-reset-tokens": "7.9s" },
+    });
   }
   if (url.endsWith("getMe")) return new Response('{"ok":true,"result":{"username":"funny_bot","first_name":"Funny","can_read_all_group_messages":true}}');
   if (url.endsWith("getWebhookInfo")) return new Response('{"ok":true,"result":{"url":"https://w.example/webhook","pending_update_count":0}}');
@@ -94,6 +98,7 @@ assert.match(user, /NOW REPLY TO Ravi:\nevaru better cheppu/);
 assert.doesNotMatch(user, /evaru better cheppu[\s\S]*evaru better cheppu/, "current message not duplicated");
 assert.match(prompt()[0].content, /romanized/);
 assert.match(prompt()[0].content, /MEME BANK/);
+assert.match(user, /MEMES THAT FIT THIS MOMENT \(mood: food/, "biryani chat picks food-mood memes");
 const tg = calls.at(-1);
 assert.match(tg.url, /sendMessage$/);
 assert.equal(tg.body.chat_id, -100);
@@ -124,8 +129,13 @@ await send(mention("@funny_bot no memory"));
 assert.equal(calls.length, 3, "still replies without memory");
 env.DB = savedDB;
 
-// 8. Gemini first, Groq as fallback.
+// 8. Default order is Groq first; with AI_ORDER flipped, Gemini first and Groq as fallback.
 env.GEMINI_API_KEY = "TEST";
+await send(mention("@funny_bot speed test"));
+assert.ok(calls[1].url.includes("groq"), "tries Groq first by default");
+assert.equal(calls.filter((c) => c.url.includes("generativelanguage")).length, 0, "no Gemini call when Groq answers");
+calls.length = 0;
+env.AI_ORDER = "gemini,groq";
 await send(mention("@funny_bot gemini try"));
 assert.match(calls[0].url, /sendChatAction$/, "shows typing first");
 assert.ok(calls[1].url.includes("generativelanguage"), "tries Gemini first");
@@ -154,6 +164,7 @@ delete env.LLM_TIMEOUT_MS;
 delete env.GEMINI_MODEL;
 geminiStatus = 200;
 delete env.GEMINI_API_KEY;
+delete env.AI_ORDER;
 
 // 9. Helpers.
 assert.equal(shouldReply(mk("/joke@funny_bot", { entities: [{ type: "bot_command", offset: 0, length: 15 }] }), "funny_bot"), true);
@@ -257,6 +268,8 @@ assert.equal(health.heat.length, 7);
 assert.equal(health.heat[0].length, 24);
 assert.ok(health.heat.flat().reduce((a, b) => a + b, 0) > 0, "heatmap counts interactions");
 assert.equal(typeof health.community.members, "number");
+assert.ok(Array.isArray(health.community.people) && health.community.people.every((p) => "name" in p && "nickname" in p && "birthday" in p), "member list for the dashboard");
+assert.equal(new Set(health.community.people.map((p) => p.name)).size, health.community.people.length, "one row per person");
 assert.equal(health.alerts.enabled, false);
 
 // 17. Telegram alerts: DM only when the level changes, then a recovery DM.
@@ -288,5 +301,142 @@ assert.match(dms()[0].body.text, /All systems operational/);
 const post = await worker.fetch(new Request("https://w.example/api/alert-test", { method: "POST", headers: { authorization: "Bearer dash" } }), env, { waitUntil() {} });
 assert.equal((await post.json()).ok, true, "test alert endpoint");
 assert.match(dms().at(-1).body.text, /test alert/);
+
+// 18. AI quota tracking: every call logged with tokens; Groq's live headers and Gemini's 429 limit are kept.
+const aiRows = env.DB.q("SELECT * FROM ai_calls");
+assert.ok(aiRows.some((r) => r.provider === "groq" && r.tokens_in === 1000 && r.tokens_out === 60 && r.ok === 1), "groq call + tokens logged");
+assert.ok(aiRows.some((r) => r.provider === "gemini" && r.status === 429), "429 logged");
+assert.ok(aiRows.some((r) => r.provider === "gemini" && r.status === 0), "timeout logged");
+const u = await (await get("/api/usage", "dash")).json();
+env.GEMINI_API_KEY = "TEST";
+const u2 = await (await get("/api/usage", "dash")).json();
+delete env.GEMINI_API_KEY;
+const groqU = u.models.find((m) => m.provider === "groq");
+assert.equal(groqU.meters.find((m) => m.key === "rpd").source, "live", "Groq daily limit from headers");
+assert.equal(groqU.meters.find((m) => m.key === "rpd").limit, 1000);
+assert.equal(groqU.live.remainingTokens, 6940);
+assert.ok(groqU.meters.find((m) => m.key === "tpd").used > 0, "tokens counted");
+const gemU = u2.models.find((m) => m.provider === "gemini");
+assert.equal(gemU.meters.find((m) => m.key === "rpd").limit, 20, "Gemini daily limit learned from the 429 body");
+assert.equal(gemU.meters.find((m) => m.key === "rpd").source, "from 429");
+assert.ok(gemU.resetAt > Date.now(), "Gemini reset time (midnight PT)");
+assert.equal((await get("/api/usage")).status, 403, "usage API needs the key");
+assert.ok(!JSON.stringify(u).includes("TEST"));
+
+// 19. Every scheduled check is saved, so outages stay on the dashboard after they clear.
+const checks = env.DB.q("SELECT * FROM health_checks ORDER BY id");
+assert.ok(checks.length >= 4, "each 10-min check logged");
+assert.ok(checks.some((c) => c.status === "serious" && c.alerted === 1), "the alerting check is marked");
+const h2 = await (await get("/api/health", "dash")).json();
+assert.equal(h2.uptime.outages.length, 1, "outage period reconstructed");
+assert.ok(h2.uptime.outages[0].end, "outage has an end (recovered)");
+assert.ok(h2.uptime.outages[0].alerted);
+assert.match(h2.uptime.outages[0].reasons.join(), /failed/);
+assert.ok(h2.uptime.uptime24h < 1 && h2.uptime.uptime24h > 0);
+// Checks are logged even with alerts turned off.
+const nChecks = checks.length; const savedAlert = env.ALERT_CHAT_ID; delete env.ALERT_CHAT_ID;
+await tick();
+assert.equal(env.DB.q("SELECT COUNT(*) n FROM health_checks")[0].n, nChecks + 1);
+env.ALERT_CHAT_ID = savedAlert;
+
+// 20. Smart meme bank: picks lines that fit the chat's mood, skips ones the bot just used.
+{
+  const { pickMemes, detectMoods, detectLanguage, MEMES } = await import("../src/memes.js");
+  const tags = (p) => p.memes.map((m) => m[3]);
+  const fail = pickMemes("exam lo fail ayyanu ra");
+  assert.deepEqual(fail.moods.slice(0, 2).sort(), ["exam", "fail"]);
+  assert.ok(tags(fail).every((t) => /fail|exam/.test(t)), "only fail/exam memes for a failed exam");
+  assert.ok(pickMemes("who ate my biryani").memes.some((m) => m[0].startsWith("Rasode")));
+  assert.ok(pickMemes("salary nahi aayi", ["[Sam]: rent kab dena hai"]).moods.includes("money"));
+  assert.ok(!detectMoods("order chesa").stress, "short words match whole words only ('dar' ≠ 'order')");
+  assert.equal(detectLanguage("enti ra idi, nuvvu cheppu"), "te");
+  assert.equal(detectLanguage("kya bhai, abhi nahi"), "hi");
+  const used = pickMemes("Monday meeting again", ["Ye dukh kaahe khatam nahi hota be 😩"]);
+  assert.ok(!used.memes.some((m) => m[0].startsWith("Ye dukh")), "skips a meme the bot just used");
+  assert.equal(pickMemes("hello").memes.length, 0, "neutral chat gets no forced memes");
+  assert.deepEqual(pickMemes("exam lo fail"), pickMemes("exam lo fail"), "same message, same picks");
+  assert.ok(MEMES.length >= 300, "bank has 300+ memes");
+  assert.equal(new Set(MEMES.map((m) => m[0])).size, MEMES.length, "no duplicate memes");
+  const MOODS = new Set(Object.keys((await import("../src/memes.js")).MOOD_WORDS));
+  assert.ok(MEMES.every((m) => m[3].split(" ").every((t) => MOODS.has(t))), "every meme mood is a known mood");
+  assert.ok(pickMemes("x").memes.length <= 5 && MEMES.every((m) => m.length === 5 && /^(te|hi|en|any)$/.test(m[2])), "bank entries well-formed");
+}
+
+// 21. Memes added by people: /meme in Telegram, bulk add on the dashboard, AI auto-tagging.
+{
+  const { parseLine, parseBatch, tagMemes } = await import("../src/meme-store.js");
+  assert.deepEqual(parseLine('1. "Thaggedhe Le" - when someone won\'t back down'), { line: "Thaggedhe Le", when: "when someone won't back down" });
+  assert.equal(parseBatch("a meme\n\nA MEME\nanother one").length, 2, "blank lines and duplicates dropped");
+  globalThis.AI_TEXT = '[{"source":"Pokiri","lang":"te","moods":["boast","banana","commit"],"when":"never backing out"}]';
+  const [t] = await tagMemes(env, [{ line: "Okkasari fix ayithe", when: "" }]);
+  assert.equal(t.source, "Pokiri");
+  assert.deepEqual(t.moods, ["boast", "commit"], "unknown moods dropped");
+  assert.ok(t.tagged);
+  globalThis.AI_TEXT = "not json lol";
+  const [g] = await tagMemes(env, [{ line: "exam lo fail ayyanu", when: "" }]);
+  assert.ok(!g.tagged && g.moods.includes("fail"), "keyword guess when the AI returns junk");
+
+  globalThis.AI_TEXT = '[{"source":"group inside joke","lang":"te","moods":["food","roast"],"when":"when Ravi orders biryani"}]';
+  await send(cmd("/meme Ravi's third biryani - when Ravi orders food"));
+  assert.match(lastText(), /Meme saved ✅/);
+  assert.equal(env.DB.q("SELECT moods FROM memes")[0].moods, "food roast");
+  await send(cmd("/meme ravi's  third biryani"));
+  assert.match(lastText(), /Already know/);
+  await send(cmd("/meme Thaggedhe Le"));
+  assert.match(lastText(), /built-in/);
+  globalThis.AI_TEXT = '[{"source":"group inside joke","lang":"en","moods":["sleep"],"when":"late"}]';
+  await send(cmd("/meme", { reply_to_message: { message_id: 5, text: "I'm 5 minutes away", from: { id: 2, first_name: "Priya" } } }));
+  assert.match(lastText(), /5 minutes away/, "replying with /meme saves that message");
+
+  globalThis.AI_TEXT = undefined;
+  await send(mention("@funny_bot biryani order chesava"));
+  const ai = calls.filter((c) => c.url.includes("groq") || c.url.includes("generativelanguage")).at(-1);
+  assert.match(ai.body.messages[1].content, /Ravi's third biryani/, "group-added meme offered in a food chat");
+
+  await send(cmd("/unmeme Ravi's third", { from: { id: 3, first_name: "Sam" } }));
+  assert.match(lastText(), /Only the person/);
+  await send(cmd("/unmeme Ravi's third"));
+  assert.match(lastText(), /Removed/);
+  await send(cmd("/memes"));
+  assert.match(lastText(), /Meme bank: \d+ total/);
+
+  const call = (path, method = "GET", body) =>
+    worker.fetch(new Request("https://w.example" + path, { method, headers: { authorization: "Bearer dash", "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined }), env, { waitUntil() {} });
+  assert.equal((await worker.fetch(new Request("https://w.example/api/memes"), env, { waitUntil() {} })).status, 403, "meme API needs the key");
+  globalThis.AI_TEXT = '[{"source":"The Office","lang":"en","moods":["work"],"when":"meetings"},{"source":"viral meme","lang":"any","moods":["fail"],"when":"flops"}]';
+  const prev = await (await call("/api/memes/tag", "POST", { text: "Ugh, meetings\nBig flop energy - when it flops" })).json();
+  assert.equal(prev.items.length, 2);
+  assert.equal(prev.items[0].source, "The Office");
+  prev.items[1].moods = ["fail", "hacker"];
+  const saved = await (await call("/api/memes", "POST", { items: prev.items })).json();
+  assert.equal(saved.added, 2);
+  const list = await (await call("/api/memes")).json();
+  assert.ok(list.builtIn >= 300);
+  assert.equal(list.items[0].moods, "fail", "unknown moods stripped on save");
+  assert.equal((await (await call("/api/memes?id=" + list.items[0].id, "DELETE")).json()).removed, true);
+  globalThis.AI_TEXT = undefined;
+}
+
+// 22. Banter: comeback mode when the bot is roasted, rotating examples.
+{
+  const { isRoastingBot, buildPersona } = await import("../src/persona.js");
+  const { pickExamples, EXAMPLES } = await import("../src/examples.js");
+  assert.ok(isRoastingBot("nuvvu waste ra"));
+  assert.ok(isRoastingBot("you're so boring"));
+  assert.ok(isRoastingBot("cringe", true), "a reply to the bot counts");
+  assert.ok(!isRoastingBot("this exam is useless lol"), "complaining about something else isn't a roast");
+  assert.ok(EXAMPLES.length >= 20);
+  assert.equal(pickExamples("hi").length, 6, "only 6 examples per reply");
+  assert.equal(pickExamples("x", true).filter((e) => e.kind === "roast").length, 3, "comebacks favoured when roasted");
+  assert.notDeepEqual(pickExamples("biryani"), pickExamples("exam tomorrow"), "examples vary per message");
+  assert.match(buildPersona("b"), /BANTER PLAYBOOK/);
+  calls.length = 0;
+  await send(mention("@funny_bot you are the most boring bot"));
+  const ai = calls.find((c) => c.url.includes("groq"));
+  assert.match(ai.body.messages[1].content, /COMEBACK MODE/);
+  calls.length = 0;
+  await send(mention("@funny_bot biryani evening?"));
+  assert.doesNotMatch(calls.find((c) => c.url.includes("groq")).body.messages[1].content, /COMEBACK MODE/);
+}
 
 console.log("All tests passed ✅");

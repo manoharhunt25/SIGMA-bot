@@ -221,8 +221,10 @@ Open `https://<your-subdomain>.workers.dev/dashboard` and enter your dashboard k
 3. The page shows: overall status with reasons, replies sent / failed / **cut off**, median and slowest reply time,
    Telegram delivery delay, each bot's webhook queue and last error, which AI model answered, database and birthday-job status.
 4. **Run live probe** sends a one-word prompt to every model in the chain and shows its time (uses a tiny bit of free quota).
-5. Also: 7-day availability, daily volume trend, engagement heatmap (IST), community stats, incident log, CSV export, light/dark theme.
-6. Optional Telegram alerts: `npx.cmd wrangler secret put ALERT_CHAT_ID` (your Telegram user id). Checked every 10 min; you get a DM only when health changes.
+5. **AI quota & usage** (live, every 15 s): requests and tokens per minute/day for each model against its free-tier limit. Groq's limits come live from its response headers; Gemini's are estimates (override with the `GEMINI_LIMITS` var, e.g. `rpm=15,rpd=500,tpm=250000`) and are corrected automatically when a 429 names the real limit.
+6. **Uptime:** every 10-min health check is saved, so outages (and the alerts they caused) stay visible after they clear.
+7. Also: 7-day availability, daily volume trend, engagement heatmap (IST), community stats, incident log, CSV export, light/dark theme.
+8. Optional Telegram alerts: `npx.cmd wrangler secret put ALERT_CHAT_ID` (your Telegram user id). Checked every 10 min; you get a DM only when health changes.
 
 "Cut off" means Cloudflare stopped the work before the reply was sent. Cloudflare allows ~30 s of background work after
 the webhook is answered, so every AI call has a 9 s limit (`LLM_TIMEOUT_MS`) and falls back to the next model.
@@ -284,4 +286,5 @@ requests per day, far more than one group chat needs.
 | 2026-12-13 | **Model chain:** Gemini Flash → Flash-Lite → Groq (Gemini tested best for romanized Telugu), plus a "typing…" indicator |
 | 2026-12-13 | **Nicknames + birthdays:** `/nick`, `/birthday`, `/birthdays`, `/forgetme` (admins can set them for others), nicknames used in replies, AI-written birthday wishes at 00:00 IST via cron, new-member welcomes, commands in the `/` menu. Tests now run on real SQLite. |
 | 2026-12-14 | **Latency fix + health dashboard:** Gemini Flash (free tier) took 60–110 s, past Cloudflare's ~30 s background limit, so replies were silently dropped. Now Flash-Lite first (~1 s), 9 s timeout per AI call with fallback to Groq, context reads/typing/saving run in parallel. New `/dashboard` with reply timings, failures and bot checks. |
+| 2026-12-15 | **AI quota + uptime:** live per-model quota widget (RPM/RPD/TPM/TPD, Groq limits read from its headers, Gemini limit learned from 429s), every health check stored with an uptime timeline and outage history (alerts used to leave no trace on the dashboard), Telegram checks retried once before declaring an outage, Workers Logs enabled. |
 | 2026-12-14 | **HUNT's BOTS dashboard v2:** Material Design 3 redesign, 7-day availability, volume trend, engagement heatmap, community insights, incident log, CSV export, light/dark + live controls, Telegram alerts on health change. Full guide in `docs/DASHBOARD.md`. |

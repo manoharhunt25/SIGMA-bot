@@ -43,6 +43,8 @@ HUNT's BOTS exists so that this class of degradation is **detected in minutes, n
 | **Platform services** — database latency, scheduler status, alerting state | Confirms supporting infrastructure is operational |
 | **Incident log & activity ledger** with CSV export | Audit trail for post-incident review and reporting |
 | **Proactive Telegram alerting** with de-duplication and recovery notices | Reduces time-to-detect without alert fatigue |
+| **AI quota & usage** — live consumption per model against RPM / RPD / TPM / TPD limits | Prevents silent service loss from exhausted free-tier quotas; supports capacity planning |
+| **Uptime timeline & outage history** — every 10-minute health check retained for 7 days | Outages remain auditable after recovery; supports SLA reporting |
 
 ---
 
@@ -68,7 +70,8 @@ flowchart LR
 | Health engine | Aggregates telemetry, runs live checks, classifies severity | `src/health.js` |
 | Presentation layer | Material Design 3 single-page console, light/dark themes | `src/dashboard.js` |
 | Alerting service | Evaluates health every 10 minutes, notifies on state change | `src/alerts.js` |
-| Data stores | `bot_events` (telemetry), `settings` (alert state) | `migrations/0003`, `0004` |
+| Quota tracker | Logs every AI call with token counts, captures provider rate-limit headers and 429 quota details | `src/usage.js` |
+| Data stores | `bot_events` (telemetry), `settings` (alert state, quota snapshots), `ai_calls` (AI usage, 3 days), `health_checks` (scheduled checks, 8 days) | `migrations/0003`–`0005` |
 
 **Design principles:** zero additional infrastructure, zero cost, no message content retained, stateless page
 (all data fetched on demand through an authenticated API).
@@ -121,6 +124,38 @@ and total interaction volume.
 - **Volume view:** daily stacked totals of Delivered / Failed / Cut off for the last 7 IST days.
 Hover any mark for the full timing breakdown.
 
+### 5.3a AI quota & usage
+One panel per model in the failover chain, refreshed **every 15 seconds** while **Live** is on (lightweight
+`/api/usage` endpoint):
+
+| Meter | Meaning |
+|---|---|
+| Requests / min | AI calls in the last 60 seconds vs. the per-minute limit |
+| Requests today | Calls since the quota day began vs. the daily limit |
+| Tokens / min | Prompt + completion tokens in the last 60 seconds vs. the per-minute limit |
+| Tokens today | Tokens since the quota day began vs. the daily limit (where one exists) |
+
+Each meter states **where its limit comes from**, because providers expose quotas differently:
+
+| Source label | Provider | How the limit is known |
+|---|---|---|
+| Live from provider headers | Groq | Read from `x-ratelimit-*` headers on every response; authoritative for your account |
+| Learned from a rate-limit error | Gemini | A 429 response names the exact quota hit; the console adopts that value |
+| Estimated limit | Gemini | Google does not publish fixed free-tier quotas; community-reported defaults are used until a 429 corrects them |
+| Published free-tier limit | Groq | Documented values for limits not present in headers |
+| Limit you configured | Any | Overridden with `GEMINI_LIMITS` / `GROQ_LIMITS` |
+
+Quota day: Gemini resets at **midnight US Pacific**; Groq refills on a **rolling window**. Meter colour escalates at
+70 % (amber), 90 % (orange) and 100 % or a 429 in the last 15 minutes (red). A 24-hour calls-per-hour sparkline
+shows demand shape.
+
+### 5.3b Uptime
+Every scheduled health check (every 10 minutes) is stored, producing a 24-hour / 7-day status timeline, uptime
+percentages and an outage count. Contiguous checks at **Needs attention** or **Outage** are merged into outage periods,
+which also appear in the incident log with duration, cause and whether a Telegram alert was sent. This closes the
+gap where a transient problem (for example, Telegram being unable to reach the webhook) triggered an alert but left no
+trace once it cleared.
+
 ### 5.4 Bot fleet
 Per-bot connectivity (Telegram `getMe`), delivery mode (webhook or polling), queue depth and the most recent
 Telegram delivery error.
@@ -151,7 +186,7 @@ serving model and any failover path. **Export** (download icon) produces a CSV f
 
 | Control | Function |
 |---|---|
-| **Live** switch | Auto-refresh every 60 seconds while the tab is visible |
+| **Live** switch | Full refresh every 60 seconds and AI quota every 15 seconds while the tab is visible |
 | Download icon | Export activity ledger as CSV |
 | Theme icon | Toggle light / dark theme (remembered per browser) |
 | Refresh icon | Immediate refresh |
@@ -164,8 +199,8 @@ serving model and any failover path. **Export** (download icon) produces a CSV f
 | Severity | Indicator | Triggering conditions |
 |---|---|---|
 | **Operational** | ✓ green | All checks passing |
-| **Degraded** | ! amber | p95 response > 15 s; polling bot has unread updates; a live AI probe failed |
-| **Needs attention** | ▲ orange | Any failed or cut-off reply; webhook queue > 5; Telegram delivery error within 60 min |
+| **Degraded** | ! amber | p95 response > 15 s; polling bot has unread updates; a live AI probe failed; a model ≥ 80 % of any quota or rate-limited in the last 15 min |
+| **Needs attention** | ▲ orange | Any failed or cut-off reply; webhook queue > 5; Telegram delivery error within 60 min; **every** AI model rate-limited |
 | **Outage** | ✕ red | A bot is unreachable, or the database is unavailable |
 
 The overall status equals the **highest** severity among active findings. Severity is always communicated by icon and
@@ -253,6 +288,8 @@ npx.cmd wrangler d1 execute witty-bot-db --remote --command "DELETE FROM bot_eve
 | `DASHBOARD_URL` | Variable | Optional | Console link included in alert messages |
 | `LLM_TIMEOUT_MS` | Variable | Optional | Per-AI-call timeout, default 9000 ms |
 | `GEMINI_MODEL` | Variable | Optional | Ordered, comma-separated Gemini models |
+| `GEMINI_LIMITS` | Variable | Optional | Gemini quota for the usage meters, e.g. `rpm=15,rpd=500,tpm=250000` (defaults are estimates) |
+| `GROQ_LIMITS` | Variable | Optional | Override Groq limits not supplied by its headers (e.g. `rpm=30,tpd=200000`) |
 
 **Endpoints**
 
@@ -261,6 +298,7 @@ npx.cmd wrangler d1 execute witty-bot-db --remote --command "DELETE FROM bot_eve
 | `GET /dashboard` | None (shell only) | Console page |
 | `GET /api/health` | Bearer key | Full health report (JSON) |
 | `GET /api/health?probe=1` | Bearer key | Health report plus live AI probes |
+| `GET /api/usage` | Bearer key | AI quota and usage per model (polled every 15 s by the console) |
 | `POST /api/alert-test` | Bearer key | Sends a test alert to `ALERT_CHAT_ID` |
 
 ---
