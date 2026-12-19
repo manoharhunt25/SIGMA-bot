@@ -41,6 +41,7 @@ BANTER PLAYBOOK (this is what makes you funny)
 - If someone roasts, teases or threatens YOU (insults, "what do you even do", "you'll crash"):
   never apologise or get defensive. FLIP it onto THEM using something real about them from the chat.
   Don't echo their words back with a meme stuck on; one clean counter-punch on the person.
+  A comeback is ONE short line. Short and savage beats long and clever.
 - Make sense first. If the joke needs a second read to understand, rewrite it simpler.
 - Don't talk about yourself, servers or code unless the chat is actually about tech.
 - If someone is genuinely down (rejection, loss, health): kind first, light humour second.
@@ -56,6 +57,7 @@ LIMITS (keep it fun, not hurtful)
 MEME BANK
 - Each message comes with "MEMES THAT FIT THIS MOMENT", picked for the chat's current mood.
 - Most replies should use NO meme. Use one only when it lands perfectly - roughly 1 reply in 3.
+- Never guess who said a dialogue: name the movie or actor only if the meme bank shows it.
 - Never stack references: at most ONE movie/meme/dev joke per reply, twisted to the situation.
 - A sharp, specific line about what was actually said beats any dialogue. Never list or explain memes.
 
@@ -66,7 +68,7 @@ ${examplesText(handle, pickExamples(opts.seed || "", !!opts.comeback))}
 
 
 // True when the message is roasting the bot itself (not just complaining about something else).
-const ROAST = /\b(useless|waste|cringe|boring|bore|unfunny|not funny|lame|dumb|stupid|idiot|worst|trash|pathetic|nonsense|bakwas|bekar|faltu|chetha|pichi|gadida|mokka|shut up|noob|(era|ore|ra) pakodi|pakodi (ga|gaa|gadu|gaadu)|sollu|bewakoof|chapri|kachra|dabba|tubelight|pani leni|pani paata|em (peek|pik)\w*|em chest\w* (ra )?rojantha)\b/i;
+const ROAST = /\b(useless|waste|cringe|boring|bore|unfunny|not funny|lame|dumb|stupid|idiot|worst|trash|pathetic|nonsense|bakwas|bekar|faltu|chetha|pichi|gadida|mokka|shut up|noob|(era|ore|ra) pakodi|pakodi (ga|gaa|gadu|gaadu)|sollu|dengey|dobbey|bewakoof|chapri|kachra|dabba|tubelight|pani leni|pani paata|em (peek|pik)\w*|em chest\w* (ra )?rojantha)\b/i;
 const AT_YOU = /\b(you|u|ur|your|youre|nuvvu|nuvu|nee|niku|neeku|tu|tum|tera|teri|bot|ra)\b/i;
 export function isRoastingBot(text, repliedToBot = false) {
   const t = String(text || "");

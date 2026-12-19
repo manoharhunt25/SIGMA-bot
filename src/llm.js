@@ -44,12 +44,14 @@ export function order(env = {}) {
 export async function callProvider(name, env, messages, model = PROVIDERS[name].models(env)[0], timeoutMs = TIMEOUT_MS) {
   const p = PROVIDERS[name];
   const key = p.key(env);
+  // "model@effort" (e.g. gemini-3.5-flash@none) sets how long a thinking model may think: none/low/medium/high.
+  const [modelId, effort] = String(model).split("@");
   if (!key) return { error: "no key", status: 0 };
   try {
     const res = await fetch(p.url, {
       method: "POST",
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
-      body: JSON.stringify({ model, messages, temperature: 0.9, max_tokens: 800, ...p.extra(model) }),
+      body: JSON.stringify({ model: modelId, messages, temperature: 0.9, max_tokens: 800, ...p.extra(modelId), ...(effort ? { reasoning_effort: effort } : {}) }),
       signal: AbortSignal.timeout(Number(env.LLM_TIMEOUT_MS) || timeoutMs),
     });
     const rate = readRateHeaders(res.headers);

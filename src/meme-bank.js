@@ -33,7 +33,7 @@ export const MEMES = [
   ["Naa chaavu nenu chastha, neekenduku?", "Pelli Choopulu", "te", "chill roast stress", "someone doing their own thing, mind your business"],
   ["Atluntadi manathoni", "DJ Tillu", "te", "boast hype chill", "swag, that's just how I am"],
   ["Single forever", "Bheeshma", "te", "love sad chill", "single life anthem"],
-  ["30 years industry ikkada", "Khadgam", "te", "boast work roast", "someone flexing their experience"],
+  ["30 years industry ikkada", "Khadgam (Prudhvi Raj)", "te", "boast work roast", "someone flexing their experience"],
   ["Shiva cycle-chain scene", "Shiva", "te", "fight hype", "a classic mass showdown"],
   ["Okkadu kabaddi scene", "Okkadu", "te", "hype fight win", "a clutch moment, game face on"],
   ["Venky train comedy", "Venky", "te", "party confused fail", "a chaotic journey or group trip"],
