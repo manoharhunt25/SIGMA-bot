@@ -115,6 +115,7 @@ main.anim .panel{animation:rise .45s both}main.anim .panel:nth-child(2),main.ani
 .chart{position:relative}.chart svg{display:block;width:100%}.chart svg path,.spark svg path{filter:drop-shadow(0 0 3px color-mix(in srgb,var(--s1) 70%,transparent))}
 .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:11px;color:var(--mut);margin-top:8px}.legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px;vertical-align:-1px}
 #tip{position:fixed;pointer-events:none;background:var(--bg);border:1px solid var(--line2);color:var(--txt);border-radius:4px;padding:8px 10px;font:12px/1.5 "JetBrains Mono",monospace;box-shadow:0 0 18px var(--glow);display:none;z-index:20;white-space:nowrap}
+.big{font:600 38px/1.1 "JetBrains Mono",monospace;color:var(--acc);margin:0 0 14px}.big small{font:700 12px Rajdhani,sans-serif;letter-spacing:.14em;text-transform:uppercase;color:var(--mut);margin-left:10px}
 /* quota */
 .quota{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:14px}
 .qm{border:1px solid var(--line);border-radius:4px;background:var(--panel2);padding:16px}
@@ -169,6 +170,9 @@ const DOT={good:"var(--good)",warning:"var(--warning)",serious:"var(--serious)",
 const QL={good:"Within limits",warning:"Approaching limit",serious:"Near limit",critical:"Rate limited"};
 const MN={rpm:"Requests / min",rpd:"Requests today",tpm:"Tokens / min",tpd:"Tokens today"};
 const SRC={live:"Live from provider headers",published:"Published free-tier limit",estimate:"Estimated limit (Google sets it per project)",configured:"Limit you configured","from 429":"Learned from a rate-limit error"};
+const CFN={requests:"Runs today",rowsRead:"Database reads today",rowsWritten:"Database writes today",storage:"Database size"};
+const full=(n)=>Number(n||0).toLocaleString("en-US");
+const mb=(n)=>(n/1e6).toFixed(n<1e7?2:0)+" MB";
 const TABS=[["overview","Overview","radar"],["ai","AI core","memory"],["rel","Reliability","shield"],["act","Activity","insights"]];
 const chip=(lvl,text)=>'<span class="chip '+lvl+'"><span class="ms">'+LV[lvl][0]+'</span>'+esc(text||LV[lvl][1])+'</span>';
 const icon=(n)=>'<span class="ms" aria-hidden="true">'+n+'</span>';
@@ -221,13 +225,37 @@ function render(anim){
  ibtn("exp","download","Export activity (CSV)")+ibtn("thm",theme()==="dark"?"light_mode":"dark_mode","Toggle theme")+ibtn("ref","refresh","Refresh now")+ibtn("out","logout","Sign out")+
  '</div></header><main'+(anim?' class="anim"':'')+'>'+body(d)+
  '<footer>HUNT&#39;S BOTS · SYNC '+new Date(d.generatedAt).toLocaleTimeString()+(auto?' · HEALTH 60 S · QUOTA 15 S':' · LIVE PAUSED')+'</footer></main>';
- wire();wireMemes();if(tab==="ai"&&!memeList)loadMemes();tickClock();drawMain();drawHeat();drawSparks();drawUptime();
+ wire();wireMemes();if(tab==="ai"&&!memeList)loadMemes();tickClock();drawMain();drawHeat();drawSparks();drawUptime();drawMsgs();
 }
 function body(d){
  if(tab==="ai")return '<div id="quota">'+quotaCard()+'</div>'+aiCard(d)+'<div id="memes">'+memeCard()+'</div>';
  if(tab==="rel")return uptimeCard(d)+incidentsCard(d);
  if(tab==="act")return '<div class="g2">'+heatCard()+commCard(d)+'</div>'+crewCard(d)+activityCard(d);
- return core(d)+perfCard()+'<div class="g2">'+botsCard(d)+platformCard(d)+'</div>';
+ return core(d)+perfCard()+'<div class="g2"><div id="msgs">'+msgCard()+'</div><div id="cf">'+cfCard()+'</div></div><div class="g2">'+botsCard(d)+platformCard(d)+'</div>';
+}
+function msgCard(){
+ const m=usage&&usage.cloudflare&&usage.cloudflare.messages,sub="Text messages the bot has read from the Telegram group.";
+ if(!m)return panel("02","forum","Messages processed",sub,'<div class="empty">'+icon("hourglass_empty")+'Waiting for the first count.</div>');
+ return panel("02","forum","Messages processed",sub,'<div class="big">'+full(m.total)+'<small>all time</small></div>'+
+  '<div class="stats"><div><b>'+full(m.today)+'</b><span>Today (UTC day)</span></div><div><b>'+full(m.live)+'</b><span>Live from the chat</span></div><div><b>'+full(m.imported)+'</b><span>Old chat import</span></div><div><b>'+full(m.replies)+'</b><span>AI replies sent</span></div></div>'+
+  '<div class="chart" id="msgd" style="margin-top:14px"></div>'+
+  (m.before?'<p class="small muted" style="margin:10px 0 0">Counted live since '+esc(usage.cloudflare.since||"today")+'. The '+full(m.before)+' live messages before that are an estimate.</p>':''));
+}
+function cfCard(){
+ const c=usage&&usage.cloudflare,sub="This bot’s share of the Workers Free plan limits.";
+ if(!c)return panel("03","cloud","Cloudflare usage",sub,'<div class="empty">'+icon("hourglass_empty")+'Waiting for the first count.</div>');
+ return panel("03","cloud","Cloudflare usage",sub,'<div class="qg">'+c.meters.map(x=>{const f=x.key==="storage"?mb:fmtN,lv=x.pct>=1?"critical":x.pct>=.9?"serious":x.pct>=.7?"warning":"";
+   return '<div><div class="l"><span>'+CFN[x.key]+'</span><span>'+(x.pct>0&&x.pct<.01?"&lt;1":Math.round(x.pct*100))+'%</span></div><div class="v">'+f(x.used)+' <small>/ '+f(x.limit)+'</small></div><div class="meter" role="meter" aria-valuenow="'+x.used+'" aria-valuemax="'+x.limit+'" aria-label="'+CFN[x.key]+'"><i class="'+lv+'" style="width:'+(Math.min(1,x.pct)*100)+'%"></i></div></div>'}).join("")+'</div>'+
+  '<div class="qfoot"><div>'+icon("schedule")+full(c.crons)+' scheduled runs + '+full(c.web)+' web requests today</div><div>'+icon("restart_alt")+'Daily limits reset in '+dur(c.resetAt-Date.now())+' (00:00 UTC)</div><div>'+icon("info")+'Counted by the bot itself since '+esc(c.since||"today")+'. Other apps in your Cloudflare account are not included.</div></div>',
+  chip(c.status,c.status==="critical"?"Limit reached":QL[c.status]));
+}
+function drawMsgs(){
+ const box=$("#msgd"),m=usage&&usage.cloudflare&&usage.cloudflare.messages;if(!box||!m)return;const W=box.clientWidth||340,H=86,B=16,ph=H-B-4,n=m.daily.length,slot=W/n,bw=Math.min(24,Math.max(3,slot-4)),max=Math.max(1,...m.daily.map(x=>x.n||0));let g="";
+ const name=(s)=>new Date(s+"T12:00:00Z").toLocaleDateString([], {month:"short",day:"numeric",timeZone:"UTC"});
+ m.daily.forEach((x,i)=>{const X=i*slot+(slot-bw)/2;g+=x.n?bar(X,H-B,bw,Math.max(2,x.n/max*ph),"var(--s1)"):'<rect x="'+X+'" y="'+(H-B-2)+'" width="'+bw+'" height="2" rx="1" fill="var(--grid)"/>';g+='<rect data-i="'+i+'" x="'+(i*slot)+'" y="0" width="'+slot+'" height="'+H+'" fill="transparent"/>'});
+ g+='<text x="0" y="'+(H-2)+'" '+TX+'>'+name(m.daily[0].day)+'</text><text x="'+W+'" y="'+(H-2)+'" text-anchor="end" '+TX+'>today'+(m.daily.some(x=>x.n)?' · peak '+full(max)+'/day':' · nothing counted yet')+'</text>';
+ box.innerHTML='<svg viewBox="0 0 '+W+' '+H+'" height="'+H+'" role="img" aria-label="Messages read per day, last 14 days">'+g+'</svg>';
+ const svg=box.querySelector("svg");svg.onmousemove=(ev)=>{const i=ev.target.dataset&&ev.target.dataset.i;if(i==null)return hideTip();const x=m.daily[i];showTip(ev,'<b>'+name(x.day)+'</b><br>'+(x.n==null?"Not counted yet":full(x.n)+" message"+(x.n===1?"":"s")))};svg.onmouseleave=hideTip;
 }
 function greet(){const h=new Date().getHours();return (h<5?"Working late":h<12?"Good morning":h<17?"Good afternoon":"Good evening")+". Fleet status follows"}
 function core(d){
@@ -244,7 +272,7 @@ function perfCard(){
   '<div class="seg" id="view"><button data-v="time" class="'+(view==="time"?"on":"")+'">Latency</button><button data-v="trend" class="'+(view==="trend"?"on":"")+'">Volume</button></div>');
 }
 function botsCard(d){
- return panel("02","smart_toy","Bot fleet","Telegram connectivity and message queues.",'<div class="list">'+d.bots.map(b=>{
+ return panel("04","smart_toy","Bot fleet","Telegram connectivity and message queues.",'<div class="list">'+d.bots.map(b=>{
   if(!b.ok)return '<div class="item"><div class="av" style="color:var(--critical);border-color:var(--critical)">!</div><div class="t"><b>Unreachable bot</b><span>'+esc(b.error)+'</span></div>'+chip("critical","Down")+'</div>';
   let lv="good",tx="Healthy";
   if(b.mode==="webhook"&&b.pending>5){lv="serious";tx=b.pending+" queued"}else if(b.mode==="webhook"&&b.lastError&&b.lastErrorAgoMin<60){lv="serious";tx="Delivery error"}else if(b.mode==="polling"&&b.pending>0){lv="warning";tx=b.pending+" unread"}
@@ -254,7 +282,7 @@ function botsCard(d){
 function platformCard(d){
  const b=d.birthday,a=d.alerts||{};
  const line=(ic,title,sub,c)=>'<div class="item"><div class="av">'+icon(ic)+'</div><div class="t"><b>'+title+'</b><span>'+sub+'</span></div>'+c+'</div>';
- return panel("03","dns","Platform services","Infrastructure, scheduled jobs and alerting.",'<div class="list">'+
+ return panel("05","dns","Platform services","Infrastructure, scheduled jobs and alerting.",'<div class="list">'+
   line("database","Cloudflare D1 database",d.db.ok?"Query latency "+secs(d.db.ms):esc(d.db.error),d.db.ok?chip("good","Online"):chip("critical","Offline"))+
   line("cake","Birthday scheduler","Daily at 00:00 IST · "+(b?"last run "+ago(b.ts)+(b.note?" · "+esc(b.note):""):"awaiting first run"),b?chip(ST[b.state][0],b.state==="sent"?"Completed":ST[b.state][1]):chip("good","Scheduled"))+
   line("notifications_active","Telegram alerts",a.enabled?"Checks every 10 min · DMs you on change"+(a.lastSentAt?" · last alert "+ago(a.lastSentAt):""):"Off · set the ALERT_CHAT_ID secret to enable",a.enabled?chip(a.level==="good"?"good":a.level,a.level==="good"?"Armed":"Alerting"):chip("warning","Disabled"))+
@@ -453,8 +481,9 @@ function drawUptime(){
 async function loadUsage(){
  if(!key||!data)return;const r=await api("/api/usage");if(!r||!r.ok)return;const u=await r.json().catch(()=>null);if(!u||u.error)return;
  usage=u;usageAt=Date.now();const q=$("#quota");if(q){q.innerHTML=quotaCard();drawSparks()}
+ const mb=$("#msgs"),cf=$("#cf");if(mb){mb.innerHTML=msgCard();drawMsgs()}if(cf)cf.innerHTML=cfCard();
 }
-addEventListener("resize",()=>{if(data){drawMain();drawHeat();drawSparks();drawUptime()}});
+addEventListener("resize",()=>{if(data){drawMain();drawHeat();drawSparks();drawUptime();drawMsgs()}});
 load();setInterval(tickClock,1000);
 setInterval(()=>{if(!key||!auto||document.visibilityState!=="visible"||(document.activeElement&&document.activeElement.id==="mtxt")||memePrev)return;if(Date.now()-lastLoad>55000)load();else if(Date.now()-usageAt>14000)loadUsage()},5000);
 </script></body></html>`;

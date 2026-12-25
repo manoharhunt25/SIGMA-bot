@@ -164,6 +164,7 @@ witty-bot/
 │   ├── identity.js   # ✏️ Who the bot is: character, likes, daily mood
 │   ├── learn.js      # Learns the group's style, jokes and people
 │   ├── loop.js       # Feedback loop: scores replies, writes lessons, rolls back bad ones
+│   ├── meter.js      # Counts Cloudflare usage and messages read, for the dashboard
 │   ├── import.js     # Learns from an exported old chat (used by tools/import-chat.mjs)
 │   ├── time.js       # Time zone helpers
 │   ├── events.js     # Timing record of every reply (for the dashboard)
@@ -179,7 +180,8 @@ witty-bot/
 │   ├── 0004_settings.sql     # D1 key/value table (alert state)
 │   ├── 0008_festivals.sql    # Which wishes were sent
 │   ├── 0009_reminders_notes.sql  # Reminders + learned notes
-│   └── 0010_feedback_loop.sql    # Reply scores + lessons
+│   ├── 0010_feedback_loop.sql    # Reply scores + lessons
+│   └── 0011_usage_daily.sql      # Daily Cloudflare usage + message counts
 ├── docs/
 │   └── DASHBOARD.md  # HUNT's BOTS dashboard guide
 ├── test/
@@ -335,3 +337,4 @@ requests per day, far more than one group chat needs.
 | 2026-12-14 | **HUNT's BOTS dashboard v2:** Material Design 3 redesign, 7-day availability, volume trend, engagement heatmap, community insights, incident log, CSV export, light/dark + live controls, Telegram alerts on health change. Full guide in `docs/DASHBOARD.md`. |
 | 2026-12-24 | **Christmas upgrade:** festival and holiday wishes, reminders, catch-up summaries, polls, the bot's own identity and daily mood, and learning from the group with `/vibe`, `/unlearn` and `/forgetme` controls. |
 | 2026-12-25 | **Feedback loop:** the bot learns from which replies get laughs, with automatic rollback. Old chat import from a Telegram export. |
+| 2026-12-25 | **Dashboard:** Cloudflare usage against the free limits, and a counter of messages read (live + imported). `/learn` and a nightly self-review. |

@@ -15,7 +15,7 @@ function testDB() {
   for (const f of readdirSync(dir).sort()) db.exec(readFileSync(new URL(f, dir), "utf8"));
   const prepare = (sql) => ({
     bind: (...a) => ({
-      async run() { const r = db.prepare(sql).run(...a); return { meta: { changes: r.changes } }; },
+      async run() { const r = db.prepare(sql).run(...a); return { meta: { changes: Number(r.changes), rows_read: 1, rows_written: 1, size_after: 250000 } }; },
       async all() { return { results: db.prepare(sql).all(...a) }; },
     }),
   });
@@ -273,7 +273,15 @@ assert.equal(new Set(health.community.people.map((p) => p.name)).size, health.co
 assert.equal(health.alerts.enabled, false);
 
 // 17. Telegram alerts: DM only when the level changes, then a recovery DM.
-const tick = async () => { const p = []; await worker.scheduled({ cron: "*/10 * * * *" }, env, { waitUntil: (x) => p.push(x) }); await Promise.all(p); };
+// Runs everything that happens in 10 minutes: the health check, then each minute's jobs.
+const tick = async () => {
+  const at = Math.floor(Date.now() / 600000) * 600000;
+  for (const event of [{ cron: "*/10 * * * *" }, ...Array.from({ length: 10 }, (_, i) => ({ cron: "* * * * *", scheduledTime: at + i * 60000 }))]) {
+    const p = [];
+    await worker.scheduled(event, env, { waitUntil: (x) => p.push(x) });
+    await Promise.all(p);
+  }
+};
 const dms = () => calls.filter((c) => c.url.endsWith("sendMessage") && c.body.chat_id === "777");
 calls = [];
 await tick();
@@ -823,5 +831,49 @@ env.ALERT_CHAT_ID = savedAlert;
   assert.equal(await review(env, c, { nightly: true }), null, "nothing new, no AI call");
   globalThis.AI_TEXT = undefined;
   console.log("/learn and nightly review ok");
+}
+// 30. Usage counters: messages, imports, Cloudflare rows, and what the dashboard gets.
+{
+  const { startMeter, cloudflareReport, utcDay } = await import("../src/meter.js");
+  const row = () => env.DB.q("SELECT * FROM usage_daily WHERE day = '" + utcDay(Date.now()) + "'")[0];
+  assert.ok(env.DB.q("SELECT * FROM usage_daily WHERE day = 'before'").length, "starting point exists");
+  const a = row();
+  assert.ok(a.crons > 0 && a.imported > 0, "crons and imported messages counted");
+  await send(mk("just chatting"));
+  await send(mk("photo", { text: undefined }));
+  await send({ ...mk("private hi"), chat: { id: 1, type: "private" } });
+  const b = row();
+  assert.equal(b.messages - a.messages, 1, "only group text messages count");
+  await send(mention("@funny_bot hello again"));
+  const c = row();
+  assert.equal(c.messages - b.messages, 1);
+  assert.equal(c.replies - b.replies, 1);
+  assert.ok(c.rows_written > b.rows_written && c.requests > b.requests && c.db_bytes === 250000);
+  await send(mk("spam"), "wrong-secret");
+  assert.equal(row().requests, c.requests, "blocked requests cost no database write");
+  await send(mk("next"));
+  assert.equal(row().requests, c.requests + 2, "and are counted with the next one");
+
+  // Work that fails in the background is still counted, and a missing table never breaks the bot.
+  const jobs = [];
+  const m = startMeter({ DB: { prepare: () => ({ bind: () => ({ run: async () => { throw new Error("no table"); }, all: async () => ({ results: [], meta: { rows_read: 3 } }) }) }) } }, { waitUntil: (p) => jobs.push(p) }, "requests");
+  await m.env.DB.prepare("x").bind().all();
+  m.ctx.waitUntil(Promise.reject(new Error("boom")));
+  m.end();
+  const done = await Promise.allSettled(jobs);
+  assert.equal(done.at(-1).status, "fulfilled");
+
+  const r = await cloudflareReport(env.DB);
+  assert.equal(r.status, "good");
+  assert.equal(r.messages.total, r.messages.live + r.messages.imported);
+  assert.equal(r.messages.daily.length, 14);
+  assert.equal(r.messages.daily.at(-1).n, r.messages.today);
+  assert.ok(r.resetAt > Date.now() && r.resetAt - Date.now() <= 24 * 3600 * 1000);
+  env.DB.raw("UPDATE usage_daily SET rows_written = 96000 WHERE day != 'before'");
+  const h = await (await get("/api/health", "dash")).json();
+  assert.ok(h.problems.some((p) => p.level === "serious" && /Cloudflare: 96% of the free daily database writes/.test(p.text)));
+  const page = await (await get("/dashboard")).text();
+  new Function(page.match(/<script>([\s\S]*)<\/script>/)[1]); // the page's code still parses
+  console.log("usage counters ok");
 }
 console.log("All tests passed ✅");

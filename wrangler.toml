@@ -2,8 +2,8 @@ name = "witty-bot"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
 
-# Crons: birthday wishes every day at 18:30 UTC = 00:00 IST; every 10 minutes health alerts, festival wishes
-# and learning from new chat; every minute reminders.
+# Crons: birthday wishes every day at 18:30 UTC = 00:00 IST; every 10 minutes health alerts; every minute reminders
+# plus one of the 10-minute jobs (festival wishes, learning, review), each in its own run to stay within 10 ms CPU.
 # Smart Placement: runs the Worker near what it talks to most (the D1 database, the AI APIs),
 # so each database read doesn't cross an ocean. Free.
 [placement]

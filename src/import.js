@@ -1,5 +1,6 @@
 // Learns from an old Telegram Desktop export. tools/import-chat.mjs sends the chat in parts; each part
 // refines the notes. Nothing is stored until { save: true }, and the old messages themselves never are.
+import { count } from "./meter.js";
 import { askLLM } from "./llm.js";
 import { recordCalls } from "./usage.js";
 import { MEMBERS } from "./members.js";
@@ -67,5 +68,6 @@ export async function importApi(request, env) {
   const rows = stats.model ? cleanNotes(raw, who, outNames) : null;
   // A bad answer must not wipe what earlier parts taught it.
   if (!rows?.length) return Response.json({ error: "AI busy", retry: true }, { status: 503 });
+  count(env, "imported", messages.length);
   return reply(rows);
 }

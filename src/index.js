@@ -23,18 +23,46 @@ import { wishBirthdays, welcome } from "./greetings.js";
 import { tg, COMMANDS } from "./telegram.js";
 import { EVENTS } from "./events.js";
 import { recordCalls, usageReport } from "./usage.js";
+import { startMeter, count } from "./meter.js";
 import { healthReport, DASHBOARD_HTML, chainModels } from "./health.js";
 import { checkAndAlert, sendAlert } from "./alerts.js";
 
 const BIRTHDAY_CRON = "30 18 * * *";
 const UPDATES = ["message", "message_reaction"]; // reactions only arrive if the bot is a group admin
 const MINUTE_CRON = "* * * * *"; // reminders
+// Cloudflare's free plan allows 10 ms of processor time per run, so the 10-minute jobs each get their own
+// run: key = minute within every 10 minutes. Festival wishes stay on :00 so they go out at midnight sharp.
+const TEN_MINUTE_JOBS = {
+  0: ["festival wishes", (env) => wishFestivals(env)],
+  3: ["learning", (env) => learnAll(env)],
+  5: ["review", (env) => reviewAll(env)],
+  7: ["people backfill", (env) => PEOPLE.backfill(env)],
+};
 const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
 
 export default {
+  // Both entry points are metered: Cloudflare usage and messages read, for the dashboard.
+  async fetch(request, env, ctx) {
+    const meter = startMeter(cleanEnv(env), ctx, "requests");
+    try {
+      return await app.fetch(request, meter.env, meter.ctx);
+    } finally {
+      meter.end();
+    }
+  },
+  async scheduled(event, env, ctx) {
+    const meter = startMeter(cleanEnv(env), ctx, "crons");
+    try {
+      await app.scheduled(event, meter.env, meter.ctx);
+    } finally {
+      meter.end();
+    }
+  },
+};
+
+const app = {
   async fetch(request, env, ctx) {
     setSpice(env.SPICE_WORDS);
-    env = cleanEnv(env);
     const url = new URL(request.url);
 
     // One-time setup: open https://<worker>/setup?key=<WEBHOOK_SECRET> in a browser.
@@ -105,17 +133,14 @@ export default {
 
   // Crons (see wrangler.toml): health alerts every 10 min, birthday wishes at 00:00 IST.
   async scheduled(event, env, ctx) {
-    env = cleanEnv(env);
     if (event.cron === MINUTE_CRON) {
       ctx.waitUntil(REMINDERS.sendDue(env).catch((e) => console.error("reminders failed", e)));
+      const job = TEN_MINUTE_JOBS[Math.floor((event.scheduledTime ?? Date.now()) / 60000) % 10];
+      if (job) ctx.waitUntil(job[1](env).catch((e) => console.error(job[0] + " failed", e)));
       return;
     }
     if (event.cron !== BIRTHDAY_CRON) {
-      ctx.waitUntil(reviewAll(env).catch((e) => console.error("review failed", e)));
-      ctx.waitUntil(learnAll(env).catch((e) => console.error("learning failed", e)));
       ctx.waitUntil(checkAndAlert(env).catch((e) => console.error("alert check failed", e)));
-      ctx.waitUntil(wishFestivals(env).catch((e) => console.error("festival wishes failed", e)));
-      ctx.waitUntil(PEOPLE.backfill(env).catch((e) => console.error("people backfill failed", e)));
       return;
     }
     // Every night: study the day's chat, then check its own replies. Works even when nobody reacts.
@@ -308,6 +333,7 @@ export async function handleUpdate(update, env, received = Date.now()) {
     });
   }
   if (!msg.text) return;
+  if (isGroup) count(env, "messages");
 
   // /nick, /birthday, /birthdays, /forgetme
   const command = parseCommand(msg, botName);
@@ -397,6 +423,7 @@ export async function handleUpdate(update, env, received = Date.now()) {
       text: replyText.replace(/\*\*(.+?)\*\*|__(.+?)__/g, "$1$2").slice(0, 4000),
       reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
     });
+    if (isGroup && sent?.ok) count(env, "replies");
     if (!sent?.ok) stats.note = "telegram: " + String(sent?.description || "send failed").slice(0, 150);
 
     // Remember the bot's own reply too, so follow-up questions make sense.

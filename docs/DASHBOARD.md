@@ -44,6 +44,8 @@ HUNT's BOTS exists so that this class of degradation is **detected in minutes, n
 | **Incident log & activity ledger** with CSV export | Audit trail for post-incident review and reporting |
 | **Proactive Telegram alerting** with de-duplication and recovery notices | Reduces time-to-detect without alert fatigue |
 | **AI quota & usage** — live consumption per model against RPM / RPD / TPM / TPD limits | Prevents silent service loss from exhausted free-tier quotas; supports capacity planning |
+| **Cloudflare usage** — runs, database reads/writes and size against the Workers Free limits | Shows how far the bot is from a hard stop |
+| **Messages processed** — live, imported and per day | Shows how much of the group's chat the bot has read |
 | **Uptime timeline & outage history** — every 10-minute health check retained for 7 days | Outages remain auditable after recovery; supports SLA reporting |
 
 ---
@@ -123,6 +125,12 @@ and total interaction volume.
 - **Latency view:** one bar per interaction (24 h or 7 d). Failed interactions are marked ✕, cut-off interactions ▲.
 - **Volume view:** daily stacked totals of Delivered / Failed / Cut off for the last 7 IST days.
 Hover any mark for the full timing breakdown.
+
+### 5.3b Cloudflare usage and messages processed
+Counted by the bot itself (`src/meter.js`, table `usage_daily`), so no Cloudflare API key is needed. Every database answer
+reports the rows it read and wrote; each run saves its totals in one write. Days are UTC because the free limits reset at
+00:00 UTC. It counts this bot only: other apps in the account, and queries from the Cloudflare website or Wrangler, are not
+included. Processor time is not shown, because a Worker can't measure its own.
 
 ### 5.3a AI quota & usage
 One panel per model in the failover chain, refreshed **every 15 seconds** while **Live** is on (lightweight

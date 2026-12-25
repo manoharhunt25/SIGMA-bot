@@ -3,6 +3,8 @@
 // - Groq sends its live limits in response headers (x-ratelimit-*); the latest snapshot is kept in settings.
 // - Gemini sends no quota headers, and Google no longer publishes fixed free-tier numbers, so its limits
 //   come from GEMINI_LIMITS (or the defaults below) and are corrected when a 429 names the real limit.
+import { cloudflareReport } from "./meter.js";
+
 const MIN = 60 * 1000;
 const DAY = 24 * 60 * MIN;
 const KEEP_MS = 3 * DAY;
@@ -91,9 +93,11 @@ export async function recordCalls(db, calls, source = "reply") {
 }
 
 // Start of today in US Pacific time (when Gemini's daily quota resets), as a timestamp.
+let pacific; // building the formatter is slow, so it is made once
 export function pacificMidnight(now = Date.now()) {
+  pacific ??= new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", hourCycle: "h23", hour: "numeric", minute: "numeric", second: "numeric" });
   const parts = Object.fromEntries(
-    new Intl.DateTimeFormat("en-US", { timeZone: "America/Los_Angeles", hourCycle: "h23", hour: "numeric", minute: "numeric", second: "numeric" })
+    pacific
       .formatToParts(new Date(now))
       .map((p) => [p.type, Number(p.value)]),
   );
@@ -107,13 +111,14 @@ export async function usageReport(env, models, now = Date.now()) {
   const db = env.DB;
   if (!db) return { models: [], error: "no database bound" };
   const since = now - DAY;
-  const [callsQ, settingsQ] = await Promise.all([
-    db.prepare("SELECT ts, provider, model, ok, status, tokens_in, tokens_out FROM ai_calls WHERE ts >= ?1").bind(Math.min(since, pacificMidnight(now))).all(),
+  const ptStart = pacificMidnight(now);
+  const [callsQ, settingsQ, cloudflare] = await Promise.all([
+    db.prepare("SELECT ts, provider, model, ok, status, tokens_in, tokens_out FROM ai_calls WHERE ts >= ?1").bind(Math.min(since, ptStart)).all(),
     db.prepare("SELECT key, value FROM settings WHERE key LIKE 'rl:%' OR key LIKE 'quota:%'").bind().all(),
+    cloudflareReport(db, now).catch((e) => (console.error("cloudflare usage failed", e), null)),
   ]);
   const rows = callsQ.results || [];
   const kv = Object.fromEntries((settingsQ.results || []).map((r) => [r.key, JSON.parse(r.value)]));
-  const ptStart = pacificMidnight(now);
 
   const out = models.map(({ provider, model }) => {
     const mine = rows.filter((r) => r.provider === provider && r.model === model);
@@ -187,5 +192,5 @@ export async function usageReport(env, models, now = Date.now()) {
       hourly,
     };
   });
-  return { generatedAt: now, windowStart: since, models: out };
+  return { generatedAt: now, windowStart: since, models: out, cloudflare };
 }

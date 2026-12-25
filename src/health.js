@@ -186,6 +186,8 @@ async function alertState(env) {
   }
 }
 
+const CF_NAMES = { requests: "daily requests", rowsRead: "daily database reads", rowsWritten: "daily database writes", storage: "database storage" };
+
 // windowMs: how far back failures count towards the status (24 h on the dashboard, 30 min for alerts).
 export async function healthReport(env, { probe = false, windowMs = DAY, light = false } = {}) {
   const now = Date.now();
@@ -199,7 +201,7 @@ export async function healthReport(env, { probe = false, windowMs = DAY, light =
   let events = [];
   if (db.ok) {
     try {
-      events = await EVENTS.since(env.DB, now - 7 * DAY);
+      events = await EVENTS.since(env.DB, now - (light ? windowMs : 7 * DAY));
     } catch (e) {
       db.ok = false;
       db.error = "bot_events: " + String(e).slice(0, 100);
@@ -260,6 +262,7 @@ export async function healthReport(env, { probe = false, windowMs = DAY, light =
         const top = x.meters.filter((k) => k.pct != null && k.pct >= 0.8).sort((a, b) => b.pct - a.pct)[0];
         if (top && !limitedNow.includes(x)) problems.push(["warning", `${x.model}: ${Math.round(top.pct * 100)}% of its ${top.key.toUpperCase()} quota used`]);
       }
+      for (const x of usage.cloudflare?.meters || []) if (x.pct >= 0.8) problems.push([x.pct >= 0.95 ? "serious" : "warning", `Cloudflare: ${Math.round(x.pct * 100)}% of the free ${CF_NAMES[x.key]} limit used`]);
     } catch (e) {
       usage = { error: String(e).slice(0, 120), models: [] };
     }
