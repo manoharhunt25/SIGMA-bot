@@ -36,14 +36,14 @@ export async function importApi(request, env) {
 
   const given = Array.isArray(body.notes)
     ? safeNotes(body.notes, outNames).filter((n) => n.kind !== "person" || who.some((p) => p.id === n.userId))
-    : current.map((n) => ({ kind: n.kind, userId: n.user_id, text: n.text }));
+    : current.filter((n) => n.kind !== "taught").map((n) => ({ kind: n.kind, userId: n.user_id, text: n.text }));
 
   if (body.save) {
     if (!given.length) return bad("no notes to save");
     const now = Date.now();
     const newPeople = [...new Set(given.map((n) => n.userId))].filter((pid) => pid && authors.has(pid) && !met.has(pid));
     await db.batch([
-      db.prepare("DELETE FROM notes WHERE chat_id = ?1").bind(chatId),
+      db.prepare("DELETE FROM notes WHERE chat_id = ?1 AND kind != 'taught'").bind(chatId),
       ...given.map((n) => db.prepare("INSERT INTO notes (chat_id, kind, user_id, text, ts) VALUES (?1, ?2, ?3, ?4, ?5)").bind(chatId, n.kind, n.userId, n.text, now)),
       ...newPeople.map((pid) => db.prepare("INSERT OR IGNORE INTO people (chat_id, user_id, display_name) VALUES (?1, ?2, ?3)").bind(chatId, pid, authors.get(pid))),
       // Chat learned while the import ran is learned again, on top of the imported notes.

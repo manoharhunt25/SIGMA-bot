@@ -13,6 +13,7 @@ import { EXAMPLES } from "./examples.js";
 import { askLLM, callProvider, usageRow, PROVIDERS } from "./llm.js";
 import { MEMBERS, istToday } from "./members.js";
 import { parseCommand, naturalCommand, handleCommand } from "./commands.js";
+import { LOOP, lessonsText, reviewAll } from "./loop.js";
 import { importApi } from "./import.js";
 import { REMINDERS } from "./reminders.js";
 import { NOTES, notesText, learnAll, learnChat } from "./learn.js";
@@ -26,6 +27,7 @@ import { healthReport, DASHBOARD_HTML, chainModels } from "./health.js";
 import { checkAndAlert, sendAlert } from "./alerts.js";
 
 const BIRTHDAY_CRON = "30 18 * * *";
+const UPDATES = ["message", "message_reaction"]; // reactions only arrive if the bot is a group admin
 const MINUTE_CRON = "* * * * *"; // reminders
 const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
 
@@ -46,7 +48,7 @@ export default {
         body: JSON.stringify({
           url: `${url.origin}/webhook`,
           secret_token: env.WEBHOOK_SECRET,
-          allowed_updates: ["message"],
+          allowed_updates: UPDATES,
           drop_pending_updates: true,
         }),
       });
@@ -109,12 +111,18 @@ export default {
       return;
     }
     if (event.cron !== BIRTHDAY_CRON) {
+      ctx.waitUntil(reviewAll(env).catch((e) => console.error("review failed", e)));
       ctx.waitUntil(learnAll(env).catch((e) => console.error("learning failed", e)));
       ctx.waitUntil(checkAndAlert(env).catch((e) => console.error("alert check failed", e)));
       ctx.waitUntil(wishFestivals(env).catch((e) => console.error("festival wishes failed", e)));
       ctx.waitUntil(PEOPLE.backfill(env).catch((e) => console.error("people backfill failed", e)));
       return;
     }
+    // Every night: study the day's chat, then check its own replies. Works even when nobody reacts.
+    ctx.waitUntil((async () => {
+      await learnAll(env, { min: 10 }).catch((e) => console.error("nightly learning failed", e));
+      await reviewAll(env, { nightly: true }).catch((e) => console.error("nightly review failed", e));
+    })());
     ctx.waitUntil(REMINDERS.cleanUp(env.DB).catch((e) => console.error("reminder clean-up failed", e)));
     ctx.waitUntil(
       (async () => {
@@ -158,6 +166,15 @@ async function labApi(request, env) {
     const sent = await tg(env, "sendMessage", { chat_id: results[0].chat_id, text: String(body.announce).slice(0, 4000), parse_mode: "HTML" });
     return Response.json({ ok: !!sent?.ok, error: sent?.ok ? null : sent?.description || "send failed" });
   }
+  // { webhook: true }: ask Telegram for the update types the bot needs, without dropping waiting messages.
+  if (body.webhook) {
+    const url = (await tg(env, "getWebhookInfo", {}))?.result?.url;
+    const set = url ? await tg(env, "setWebhook", { url, secret_token: env.WEBHOOK_SECRET, allowed_updates: UPDATES }) : null;
+    const me = Number(String(env.TELEGRAM_BOT_TOKEN).split(":")[0]);
+    const { results } = await env.DB.prepare("SELECT DISTINCT chat_id FROM messages WHERE chat_id < ?1").bind(0).all();
+    const status = await Promise.all((results || []).map(async (r) => (await tg(env, "getChatMember", { chat_id: r.chat_id, user_id: me }))?.result?.status));
+    return Response.json({ ok: !!set?.ok, updates: (await tg(env, "getWebhookInfo", {}))?.result?.allowed_updates, botIs: status });
+  }
   // { menu: true }: refresh the "/" menu after adding a command.
   if (body.menu) {
     const r = await Promise.all([{ type: "all_group_chats" }, { type: "default" }].map((scope) => tg(env, "setMyCommands", { commands: COMMANDS, scope })));
@@ -196,7 +213,7 @@ async function labApi(request, env) {
   const msg = { from, chat: { id: target.chat_id, type: "supergroup" }, text, reply_to_message: repliedToBot && lastBot ? { text: lastBot.text, from: { username: botName } } : undefined };
   const userText = cleanText(text, botName);
   const persona = buildPersona(botName, { seed: userText, comeback: isRoastingBot(userText, repliedToBot), name: identityName(env) });
-  const messages = buildMessages(msg, userText, botName, hist, persona, members, await customMemes(env.DB), people, await NOTES.list(env.DB, target.chat_id));
+  const messages = buildMessages(msg, userText, botName, hist, persona, members, await customMemes(env.DB), people, await NOTES.list(env.DB, target.chat_id), Array.isArray(body.lessons) ? body.lessons : (await LOOP.current(env.DB, target.chat_id)).lessons);
   const models = (Array.isArray(body.models) ? body.models : []).slice(0, 8);
   const rows = [];
   const results = await Promise.all(models.map(async (id) => {
@@ -275,6 +292,7 @@ function cleanEnv(env) {
 }
 
 export async function handleUpdate(update, env, received = Date.now()) {
+  if (update.message_reaction) return LOOP.onReaction(env.DB, update.message_reaction);
   const msg = update.message;
   if (!msg || msg.from?.is_bot) return;
 
@@ -316,9 +334,15 @@ export async function handleUpdate(update, env, received = Date.now()) {
     text: msg.text,
   };
 
+  // Laughing at (or complaining about) the bot's last reply scores it.
+  const scored = isGroup ? LOOP.onText(env.DB, msg, threadId, repliedToBot).catch((e) => console.error("score failed", e)) : null;
+
   if (!shouldReply(msg, botName)) {
     // Not for us: just remember it (only the last ~150 per chat/topic are kept).
-    if (isGroup) await Promise.all([seen, MEMORY.save(env.DB, userRow)]);
+    if (isGroup) {
+      await scored; // reads the last message, so before this one is saved
+      await Promise.all([seen, MEMORY.save(env.DB, userRow)]);
+    }
     return;
   }
 
@@ -340,12 +364,14 @@ export async function handleUpdate(update, env, received = Date.now()) {
       action: "typing",
       ...(msg.is_topic_message ? { message_thread_id: msg.message_thread_id } : {}),
     }).catch(() => {});
-    const [history, members, people, added, notes] = await Promise.all([
+    await scored;
+    const [history, members, people, added, notes, loop] = await Promise.all([
       isGroup ? MEMORY.recent(env.DB, msg.chat.id, threadId) : [],
       isGroup ? MEMBERS.list(env.DB, msg.chat.id) : [],
       isGroup ? PEOPLE.list(env.DB, msg.chat.id) : [],
       customMemes(env.DB),
       isGroup ? NOTES.list(env.DB, msg.chat.id) : [],
+      isGroup && env.DB ? LOOP.current(env.DB, msg.chat.id) : { id: 0, lessons: [] },
     ]);
     // Save this message (after reading history, so it isn't listed twice) while the AI thinks.
     const saving = isGroup ? MEMORY.save(env.DB, userRow) : null;
@@ -354,7 +380,7 @@ export async function handleUpdate(update, env, received = Date.now()) {
     const userText = cleanText(msg.text, botName);
     const comeback = isRoastingBot(userText, repliedToBot);
     const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""), { seed: userText, comeback, name: identityName(env) });
-    const prompt = buildMessages(msg, userText, botName, history, persona, members, added, people, notes);
+    const prompt = buildMessages(msg, userText, botName, history, persona, members, added, people, notes, loop.lessons);
     const { mode, text: replyText, retried } = await freshReply((m, s) => askLLM(env, m, s), prompt, history, msg, userText, members, stats);
     stats.note = [mode, retried && "retried a repeat"].filter(Boolean).join(", ") || null;
     await Promise.all([typing, saving, seen]);
@@ -384,6 +410,10 @@ export async function handleUpdate(update, env, received = Date.now()) {
         replyToName: displayName(msg.from),
         text: replyText,
       });
+    }
+    if (isGroup && env.DB && sent?.ok && stats.model) {
+      const quiet = people.some((p) => p.user_id === msg.from.id && p.no_learn);
+      await LOOP.saveReply(env.DB, { chatId: msg.chat.id, messageId: sent.result?.message_id, mode, askerId: msg.from.id, asked: quiet ? "" : userText, reply: replyText, lessonSet: loop.id });
     }
     return !!sent?.ok;
   });
@@ -457,7 +487,7 @@ export function cleanText(text, botName) {
 }
 
 // Builds the prompt: persona + recent group chat + the message to answer.
-export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName), members = [], addedMemes = [], people = [], notes = []) {
+export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName), members = [], addedMemes = [], people = [], notes = [], lessons = []) {
   const everyone = roster(members, people);
   const realName = displayName(msg.from);
   const nick = everyone.find((p) => p.id === msg.from?.id)?.nick;
@@ -530,6 +560,7 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
   const about = mentioned(userText, everyone);
   if (about) parts.push(about);
   parts.push(`NOW REPLY TO ${who}:\n${tidy(userText)}`);
+  if (lessons.length) parts.push(lessonsText(lessons));
   parts.push(FORMAT);
   return [
     { role: "system", content: persona },

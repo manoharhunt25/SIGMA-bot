@@ -6,16 +6,19 @@ import { PEOPLE } from "./people.js";
 import { tg } from "./telegram.js";
 import { REMINDERS, REMIND, MAX_PENDING, parseWhen, parseZone, showTime } from "./reminders.js";
 import { catchUp, CATCHUP } from "./catchup.js";
-import { NOTES } from "./learn.js";
+import { NOTES, teach, learnChat, MAX_TAUGHT } from "./learn.js";
+import { LOOP } from "./loop.js";
 import { CENTRAL } from "./time.js";
 import { parseLine, tagMemes, addMemes, countToday, findMeme, removeMeme, listMemes, builtInCount, DAILY_LIMIT } from "./meme-store.js";
 
-const KNOWN = new Set(["nick", "birthday", "birthdays", "festivals", "forgetme", "meme", "unmeme", "memes", "remind", "reminders", "unremind", "timezone", "catchup", "poll", "vibe", "unlearn", "learnme"]);
+const KNOWN = new Set(["nick", "birthday", "birthdays", "festivals", "forgetme", "meme", "unmeme", "memes", "remind", "reminders", "unremind", "timezone", "catchup", "poll", "vibe", "learn", "unlearn", "learnme"]);
 const IN_DM = new Set(["remind", "reminders", "unremind", "timezone"]);
 
 // "@bot remind me at 8pm to call" and "@bot em miss ayya?" work without a slash.
 export function naturalCommand(text) {
   if (REMIND.test(text)) return { cmd: "remind", arg: text };
+  const t = text.trim().match(/^(?:please\s+)?(?:learn|remember|note)\s+(?:that|this)\b[\s:,-]*(.*)$/is) || text.trim().match(/^(?:idi\s+)?(?:gurthu|gurtu)\s*pett?uko\b[\s:,-]*(.*)$/is);
+  if (t) return { cmd: "learn", arg: t[1].trim(), natural: true };
   if (text.length < 70 && CATCHUP.test(text)) return { cmd: "catchup", arg: "" };
   return null;
 }
@@ -40,7 +43,7 @@ export function parseCommand(msg, botName) {
   return KNOWN.has(cmd) ? { cmd, arg: msg.text.slice(e.length).trim() } : null;
 }
 
-export async function handleCommand(msg, env, { cmd, arg }, displayName) {
+export async function handleCommand(msg, env, { cmd, arg, natural }, displayName) {
   const reply = (text) =>
     tg(env, "sendMessage", {
       chat_id: msg.chat.id,
@@ -137,24 +140,55 @@ export async function handleCommand(msg, env, { cmd, arg }, displayName) {
 
   // What the bot has learned: open to everyone, so nothing is kept in secret.
   if (cmd === "vibe") {
-    const [notes, people] = await Promise.all([NOTES.list(env.DB, chatId), PEOPLE.list(env.DB, chatId)]);
-    if (!notes.length) return reply("Still learning about you all 👀 Keep chatting, check again later.");
+    const [notes, people, { lessons }] = await Promise.all([NOTES.list(env.DB, chatId), PEOPLE.list(env.DB, chatId), LOOP.current(env.DB, chatId)]);
+    if (!notes.length && !lessons.length) return reply("Still learning about you all 👀 Keep chatting, check again later.");
     const names = new Map(people.map((p) => [p.user_id, p.display_name]));
     const part = (title, kind) => {
-      const l = notes.filter((n) => n.kind === kind).map((n) => `• ${n.user_id ? `${names.get(n.user_id) || "someone"}: ` : ""}${n.text}`);
+      const l = notes.filter((n) => n.kind === kind).map((n) => `• ${n.kind === "person" ? `${names.get(n.user_id) || "someone"}: ` : ""}${n.text}`);
       return l.length ? `${title}\n${l.join("\n")}\n\n` : "";
     };
-    return reply(`${part("🗣️ How you all talk", "style")}${part("😂 Running jokes", "joke")}${part("👥 People", "person")}${part("🤖 Me", "self")}Something wrong? /unlearn <a few words of it> · /forgetme stops me learning about you`.slice(0, 4000));
+    return reply(`${part("🗣️ How you all talk", "style")}${part("😂 Running jokes", "joke")}${part("🎓 Taught by you", "taught")}${part("👥 People", "person")}${part("🤖 Me", "self")}${lessons.length ? `📈 What works on you all (from your reactions)\n${lessons.map((l) => `• ${l}`).join("\n")}\n\n` : ""}Something wrong? /unlearn <a few words of it> · /forgetme stops me learning about you`.slice(0, 4000));
   }
 
   if (cmd === "unlearn") {
     if (arg.length < 3) return reply("Usage: /unlearn <a few words of the note>. See the notes with /vibe");
     const hits = (await NOTES.list(env.DB, chatId)).filter((n) => n.text.toLowerCase().includes(arg.toLowerCase()));
-    if (!hits.length) return reply("No note with those words 🤔 See them all with /vibe");
+    const isHit = (l) => l.toLowerCase().includes(arg.toLowerCase());
+    const lessonHit = (await LOOP.current(env.DB, chatId)).lessons.some(isHit);
+    if (!hits.length && !lessonHit) return reply("No note with those words 🤔 See them all with /vibe");
     // Anyone can delete notes about themselves; the rest needs an admin.
-    if (!hits.every((n) => n.user_id === me.id) && !(await isAdmin())) return reply("Only a group admin can delete notes that aren't about you 🙂");
+    if ((lessonHit || !hits.every((n) => n.user_id === me.id)) && !(await isAdmin())) return reply("Only a group admin can delete notes that aren't about you 🙂");
     await NOTES.remove(env.DB, hits.map((n) => n.id));
-    return reply(`Forgotten 🗑️ (${hits.length} note${hits.length > 1 ? "s" : ""})`);
+    const gone = hits.length + (lessonHit ? await LOOP.drop(env.DB, chatId, isHit) : 0);
+    return reply(`Forgotten 🗑️ (${gone} note${gone > 1 ? "s" : ""})`);
+  }
+
+  // /learn <fact>, /learn as a reply to a message, or just /learn = study the recent chat now.
+  if (cmd === "learn") {
+    const quoted = msg.reply_to_message;
+    const from = quoted?.from;
+    let fact = arg;
+    if (!fact && quoted?.text && !from?.is_bot) {
+      const quiet = (await PEOPLE.list(env.DB, chatId)).some((p) => p.user_id === from?.id && p.no_learn);
+      if (quiet) return reply("That person asked me not to learn about them, so no 🙂");
+      fact = `${displayName(from)} said: "${quoted.text.slice(0, 180)}"`;
+    }
+    if (!fact && (natural || quoted)) return reply("Em nerchukovali? Example: /learn Friday ante mana biryani day");
+    if (fact) {
+      const r = await teach(env.DB, chatId, me, fact);
+      return reply({
+        ok: `Nerchukunna ✅ "${fact.slice(0, 220)}"\nWrong aa? /unlearn <words>`,
+        known: "Idi naaku already telusu 😎",
+        full: `Brain full ra 😅 (${MAX_TAUGHT} facts). Delete one first: /unlearn <words>`,
+        private: "Idi save cheyanu 🙏 I only keep fun facts about the group: no private stuff (health, money, love life, religion, contacts), and no orders for me.",
+      }[r]);
+    }
+    // One AI call, at most every 5 minutes per group.
+    const key = `study:${chatId}`;
+    const claim = await env.DB.prepare("INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE CAST(settings.value AS INTEGER) < ?3").bind(key, String(Date.now()), Date.now() - 5 * 60 * 1000).run();
+    if (!claim?.meta?.changes) return reply("Ippude chadivanu ra 📚 Try again in 5 minutes, or teach me: /learn <fact>");
+    const rows = await learnChat(env, chatId, { min: 1 });
+    return reply(rows ? "Recent chat chadivanu 📚 See what I know: /vibe" : "Nothing new to learn right now. Teach me: /learn Friday ante mana biryani day");
   }
 
   if (cmd === "learnme") {
@@ -169,7 +203,7 @@ export async function handleCommand(msg, env, { cmd, arg }, displayName) {
   if (cmd === "forgetme") {
     const nick = (await MEMBERS.list(env.DB, chatId)).find((m) => m.user_id === me.id)?.nickname;
     const gone = await MEMBERS.forget(env.DB, chatId, me.id);
-    await Promise.all([PEOPLE.forget(env.DB, chatId, me), NOTES.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick])]);
+    await Promise.all([PEOPLE.forget(env.DB, chatId, me), NOTES.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick]), LOOP.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick])]);
     return reply(`Deleted ✅ ${gone ? "Nee nickname, birthday, notes, messages anni marchipoyanu." : "Nee messages, notes anni marchipoyanu."} I won't learn about you anymore (/learnme to undo).`);
   }
 

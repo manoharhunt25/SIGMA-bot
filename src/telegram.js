@@ -18,6 +18,7 @@ export const COMMANDS = [
   { command: "reminders", description: "Waiting reminders (cancel: /unremind 1)" },
   { command: "catchup", description: "What did I miss?" },
   { command: "poll", description: "Make a poll: /poll Dinner? Biryani, Pizza" },
+  { command: "learn", description: "Teach me: /learn <fact>, or reply to a message with /learn" },
   { command: "vibe", description: "What I've learned about this group" },
   { command: "nick", description: "Set your nickname: /nick Bunny" },
   { command: "birthday", description: "Set your birthday: /birthday 25-12" },

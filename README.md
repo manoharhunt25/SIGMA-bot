@@ -108,6 +108,7 @@ sequenceDiagram
 | `/catchup` | Summary of what you missed. Also "@bot em miss ayya?" |
 | `/poll Dinner? Biryani, Pizza` | Creates a Telegram poll. |
 | `/festivals` | The next festivals and holidays it will wish for. |
+| `/learn Friday ante biryani day` | Teach it a fact; it knows it right away. Also: reply to a message with `/learn`, "@bot remember that …", "@bot gurthu pettuko …". `/learn` alone studies the recent chat now (once per 5 minutes). |
 | `/vibe` | Everything the bot has learned about the group. |
 | `/unlearn <words>` | Delete a wrong note (your own, or any as an admin). |
 | `/forgetme` | Delete everything saved about you (nickname, birthday, notes, stored messages) and stop learning about you. `/learnme` turns it back on. |
@@ -125,6 +126,13 @@ short memory. To wipe it:
 
 **Nicknames and birthdays:** only what members choose to set. Birthdays are stored as day and month only.
 Anyone can delete their own details with `/forgetme`.
+
+**Feedback loop** (`src/loop.js`): the bot scores its own replies from the group's answers ("🤣", "same joke malli") and emoji reactions
+(Telegram sends reactions only if the bot is a **group admin**; it needs no admin rights switched on). After every 8 rated replies it compares hits
+and flops and rewrites up to 6 short lessons that go into its prompt. If the next replies score clearly worse, it goes back to the lessons before.
+Every night (00:00 IST) it also studies the day's chat and reviews its own replies, so it improves even when nobody reacts.
+Lessons can't touch the rules: a filter drops anything about swearing, more roasting or people. `/vibe` shows them, `/unlearn` deletes them.
+It stores its last 300 replies with the message each one answered.
 
 **Old chat:** Telegram doesn't give bots old messages, but you can teach them from an export: Telegram Desktop, open the group,
 ⋮, Export chat history, format JSON, no media. Then `node tools/import-chat.mjs "path\to\result.json"` shows what it would learn, and
@@ -155,6 +163,7 @@ witty-bot/
 │   ├── catchup.js    # /catchup summaries
 │   ├── identity.js   # ✏️ Who the bot is: character, likes, daily mood
 │   ├── learn.js      # Learns the group's style, jokes and people
+│   ├── loop.js       # Feedback loop: scores replies, writes lessons, rolls back bad ones
 │   ├── import.js     # Learns from an exported old chat (used by tools/import-chat.mjs)
 │   ├── time.js       # Time zone helpers
 │   ├── events.js     # Timing record of every reply (for the dashboard)
@@ -169,7 +178,8 @@ witty-bot/
 │   ├── 0003_bot_events.sql   # D1 table for reply timings (dashboard)
 │   ├── 0004_settings.sql     # D1 key/value table (alert state)
 │   ├── 0008_festivals.sql    # Which wishes were sent
-│   └── 0009_reminders_notes.sql  # Reminders + learned notes
+│   ├── 0009_reminders_notes.sql  # Reminders + learned notes
+│   └── 0010_feedback_loop.sql    # Reply scores + lessons
 ├── docs/
 │   └── DASHBOARD.md  # HUNT's BOTS dashboard guide
 ├── test/
@@ -324,3 +334,4 @@ requests per day, far more than one group chat needs.
 | 2026-12-15 | **AI quota + uptime:** live per-model quota widget (RPM/RPD/TPM/TPD, Groq limits read from its headers, Gemini limit learned from 429s), every health check stored with an uptime timeline and outage history (alerts used to leave no trace on the dashboard), Telegram checks retried once before declaring an outage, Workers Logs enabled. |
 | 2026-12-14 | **HUNT's BOTS dashboard v2:** Material Design 3 redesign, 7-day availability, volume trend, engagement heatmap, community insights, incident log, CSV export, light/dark + live controls, Telegram alerts on health change. Full guide in `docs/DASHBOARD.md`. |
 | 2026-12-24 | **Christmas upgrade:** festival and holiday wishes, reminders, catch-up summaries, polls, the bot's own identity and daily mood, and learning from the group with `/vibe`, `/unlearn` and `/forgetme` controls. |
+| 2026-12-25 | **Feedback loop:** the bot learns from which replies get laughs, with automatic rollback. Old chat import from a Telegram export. |
