@@ -77,10 +77,11 @@ const level = (p) => (p >= 1 ? "critical" : p >= 0.9 ? "serious" : p >= 0.7 ? "w
 
 export async function cloudflareReport(db, now = Date.now()) {
   const from = utcDay(now - 13 * DAY);
-  const [recent, totals, first] = await Promise.all([
+  const [recent, totals, first, old] = await Promise.all([
     db.prepare("SELECT * FROM usage_daily WHERE day >= ?1 AND day != 'before'").bind(from).all(),
     db.prepare("SELECT SUM(messages) AS messages, SUM(imported) AS imported, SUM(replies) AS replies, MAX(CASE WHEN day = ?1 THEN messages END) AS before FROM usage_daily").bind("before").all(),
     db.prepare("SELECT MIN(day) AS day FROM usage_daily WHERE day != ?1").bind("before").all(),
+    db.prepare("SELECT value FROM settings WHERE key = ?1").bind("old_count").all(),
   ]);
   const rows = Object.fromEntries((recent.results || []).map((r) => [r.day, r]));
   const today = rows[utcDay(now)] || {};
@@ -106,6 +107,7 @@ export async function cloudflareReport(db, now = Date.now()) {
       imported: t.imported || 0,
       total: (t.messages || 0) + (t.imported || 0),
       replies: t.replies || 0,
+      searchable: Number(old.results?.[0]?.value) || 0, // old messages the bot can look up
       daily: Array.from({ length: 14 }, (_, i) => utcDay(now - (13 - i) * DAY)).map((day) => ({ day, n: rows[day] ? rows[day].messages : null })),
     },
   };

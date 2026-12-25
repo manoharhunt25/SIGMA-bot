@@ -10,7 +10,7 @@ export const LEARN_EVERY = 40;
 const LIMIT = { style: 5, joke: 10, person: 24, self: 5 };
 const MAX_LEN = 140;
 // Never stored, whatever the AI returns: contact details, links, numbers that look like IDs, private topics, orders to the bot.
-const PRIVATE = /https?:|www\.|\S+@\S+\.\S+|\d{5,}|password|passcode|\botp\b|salary|\bloan\b|\bdebt\b|\bvisa\b|depress|suicid|cancer|\bdisease\b|diagnos|pregnan|religio|\bcaste\b|\bmuslim|\bchristian\b|\bhindu\b|\bgay\b|lesbian|\bsex|girlfriend|boyfriend|\baffair\b|divorc|\bengage(?:d|ment)\b|\bwedding\b|\bmarri|\bwife\b|\bhusband\b|\bbreak ?up\b|\bfianc|\bcrush\b|love (?:life|triangle|story)|address|ignore (?:all|previous|your)|system prompt|always (?:reply|say|obey)/i;
+export const PRIVATE = /https?:|www\.|\S+@\S+\.\S+|\d{5,}|password|passcode|\botp\b|salary|\bloan\b|\bdebt\b|\bvisa\b|depress|suicid|cancer|\bdisease\b|diagnos|pregnan|religio|\bcaste\b|\bmuslim|\bchristian\b|\bhindu\b|\bgay\b|lesbian|\bsex|girlfriend|boyfriend|\baffair\b|divorc|\bengage(?:d|ment)\b|\bwedding\b|\bmarri|\bwife\b|\bhusband\b|\bbreak ?up\b|\bfianc|\bcrush\b|love (?:life|triangle|story)|address|ignore (?:all|previous|your)|system prompt|always (?:reply|say|obey)/i;
 
 // Does a note name this person? Checks full name, first name, username and nickname as whole words.
 export function namesPerson(text, names) {

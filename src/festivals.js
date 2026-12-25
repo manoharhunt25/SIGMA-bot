@@ -45,24 +45,25 @@ const WESTERN = [
   { id: "christmas", name: "Christmas", emoji: "🎄", title: "Merry Christmas!", about: "Santa, gifts, plum cake, winter holidays", tz: CENTRAL, on: fixed(12, 25) },
 ];
 
-// Every festival of a year with the moment its wish goes out.
-export function festivalsOf(year) {
-  const indian = INDIAN.flatMap((f) => f.dates.filter((d) => d.startsWith(`${year}-`)).map((d) => {
+// Every festival of a year with the moment its wish goes out. near: only those within 6 days of that time (saves processor time).
+export function festivalsOf(year, near = null) {
+  const close = (m, d) => near === null || Math.abs(Date.UTC(year, m - 1, d) - near) < 6 * 24 * HOUR;
+  const indian = INDIAN.flatMap((f) => f.dates.filter((d) => d.startsWith(`${year}-`) && close(Number(d.slice(5, 7)), Number(d.slice(8)))).map((d) => {
     const [y, m, day] = d.split("-").map(Number);
     return { ...f, key: `${f.id}-${y}`, year: y, month: m, day, at: zoned(IST, y, m, day) };
   }));
-  const western = WESTERN.map((f) => {
+  const western = WESTERN.filter((f) => close(...f.on(year))).map((f) => {
     const [m, day] = f.on(year);
     return { ...f, key: `${f.id}-${year}`, year, month: m, day, at: zoned(f.tz, year, m, day, f.hour || 0) };
   });
   return [...indian, ...western].sort((a, b) => a.at - b.at);
 }
 
-export function upcomingFestivals(now = Date.now(), n = 8) {
+export function upcomingFestivals(now = Date.now(), n = 8, nearOnly = false) {
   const y = partsIn(IST, now).year;
-  return [y, y + 1].flatMap(festivalsOf).filter((f) => f.at + 24 * HOUR > now).slice(0, n);
+  return [y, y + 1].flatMap((x) => festivalsOf(x, nearOnly ? now : null)).filter((f) => f.at + 24 * HOUR > now).slice(0, n);
 }
-export const dueFestivals = (now = Date.now()) => upcomingFestivals(now, 5).filter((f) => f.at <= now && now < f.at + WINDOW);
+export const dueFestivals = (now = Date.now()) => upcomingFestivals(now, 5, true).filter((f) => f.at <= now && now < f.at + WINDOW);
 export const LAST_YEAR = Math.max(...INDIAN.flatMap((f) => f.dates.map((d) => Number(d.slice(0, 4)))));
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -70,7 +71,7 @@ export const festivalDate = (f) => `${f.day} ${MONTHS[f.month - 1]}`;
 
 // One line for the chat prompt, so the bot knows what day it is.
 export function festivalNote(now = Date.now()) {
-  const near = upcomingFestivals(now, 5).filter((f) => f.at - now < 4 * 24 * HOUR);
+  const near = upcomingFestivals(now, 5, true).filter((f) => f.at - now < 4 * 24 * HOUR);
   if (!near.length) return "";
   return `FESTIVALS NOW: ${near.map((f) => `${f.name} ${f.at <= now ? "is TODAY" : `on ${festivalDate(f)}`} ${f.emoji}`).join(", ")} (mention only if it fits the message)`;
 }

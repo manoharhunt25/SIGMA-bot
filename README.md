@@ -127,6 +127,12 @@ short memory. To wipe it:
 **Nicknames and birthdays:** only what members choose to set. Birthdays are stored as day and month only.
 Anyone can delete their own details with `/forgetme`.
 
+**Old chat memory** (`src/oldchat.js`): the bot can look up real moments from the group's old chat when a message matches one, or when someone
+asks ("remember that trip?"). Fill it with `node tools/import-memory.mjs "path\to\result.json"` (`--check` first shows what would be stored; run
+it again to continue where it stopped). Private-looking lines are removed on your computer before the upload. The search runs inside D1 (full-text
+index), so it costs no extra AI calls. `/forgetme` hides a person's old messages at once and deletes them over the next day or so. To delete
+everything: `npx.cmd wrangler d1 execute witty-bot-db --remote --command "DELETE FROM old_chat"`. Ask your group before you use this.
+
 **Feedback loop** (`src/loop.js`): the bot scores its own replies from the group's answers ("🤣", "same joke malli") and emoji reactions
 (Telegram sends reactions only if the bot is a **group admin**; it needs no admin rights switched on). After every 8 rated replies it compares hits
 and flops and rewrites up to 6 short lessons that go into its prompt. If the next replies score clearly worse, it goes back to the lessons before.
@@ -164,6 +170,7 @@ witty-bot/
 │   ├── identity.js   # ✏️ Who the bot is: character, likes, daily mood
 │   ├── learn.js      # Learns the group's style, jokes and people
 │   ├── loop.js       # Feedback loop: scores replies, writes lessons, rolls back bad ones
+│   ├── oldchat.js    # Searchable memory of the old group chat
 │   ├── meter.js      # Counts Cloudflare usage and messages read, for the dashboard
 │   ├── import.js     # Learns from an exported old chat (used by tools/import-chat.mjs)
 │   ├── time.js       # Time zone helpers
@@ -181,7 +188,8 @@ witty-bot/
 │   ├── 0008_festivals.sql    # Which wishes were sent
 │   ├── 0009_reminders_notes.sql  # Reminders + learned notes
 │   ├── 0010_feedback_loop.sql    # Reply scores + lessons
-│   └── 0011_usage_daily.sql      # Daily Cloudflare usage + message counts
+│   ├── 0011_usage_daily.sql      # Daily Cloudflare usage + message counts
+│   └── 0012_old_chat.sql         # Searchable old chat
 ├── docs/
 │   └── DASHBOARD.md  # HUNT's BOTS dashboard guide
 ├── test/
@@ -338,3 +346,4 @@ requests per day, far more than one group chat needs.
 | 2026-12-24 | **Christmas upgrade:** festival and holiday wishes, reminders, catch-up summaries, polls, the bot's own identity and daily mood, and learning from the group with `/vibe`, `/unlearn` and `/forgetme` controls. |
 | 2026-12-25 | **Feedback loop:** the bot learns from which replies get laughs, with automatic rollback. Old chat import from a Telegram export. |
 | 2026-12-25 | **Dashboard:** Cloudflare usage against the free limits, and a counter of messages read (live + imported). `/learn` and a nightly self-review. |
+| 2026-12-25 | **Old chat memory:** the bot can look up real moments from years of old messages. |

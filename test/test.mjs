@@ -876,4 +876,53 @@ env.ALERT_CHAT_ID = savedAlert;
   new Function(page.match(/<script>([\s\S]*)<\/script>/)[1]); // the page's code still parses
   console.log("usage counters ok");
 }
+// 31. Searchable old chat.
+{
+  const { conversations, commonWords, toSql, isPrivate } = await import("../tools/import-memory.mjs");
+  const { OLD, memoryText } = await import("../src/oldchat.js");
+  const c = -700, chat7 = { id: c, type: "supergroup" }, a = { id: 5001, first_name: "Arjun" }, k = { id: 5002, first_name: "Kiran" };
+  let t = Date.UTC(2019, 4, 1) / 1000;
+  const m = (id, text, gap = 60, extra = {}) => ({ type: "message", from_id: "user" + id, from: "x", text, date_unixtime: String((t += gap)), ...extra });
+  const data = { id: 700, messages: [
+    m(5001, "Goa trip lo scooter padipoyindi"), m(5002, "nuvve kada nadipindi, helmet kuda ledu"), m(5001, "my account number is 12345678901"), m(5002, "beach daggara jacket marchipoya"),
+    m(5001, "Vizag match ki tickets konnava", 9999), m(5002, "it's sold out ra, stadium full"), m(5002, "https://spam.example"), m(5001, "forwarded", 5, { forwarded_from: "z" }),
+    ...Array.from({ length: 12 }, (_, i) => [m(5001, "ivala movie chuddama " + "abcdefghijkl"[i].repeat(4), 9999), m(5002, "movie time cheppu " + "abcdefghijkl"[i].repeat(5))]).flat(),
+  ] };
+  assert.ok(isPrivate("salary 20 lpa") && isPrivate("call 98765 43210") && !isPrivate("I love this movie"));
+  const { list, count } = conversations(data);
+  assert.equal(list.length, 14);
+  assert.equal(count.private, 2);
+  assert.ok(!JSON.stringify(list).includes("12345678901") && !JSON.stringify(list).includes("forwarded"));
+  const common = commonWords(list, 0.3);
+  assert.ok(common.includes("movie") && !common.includes("goa"));
+  env.DB.raw(toSql(list, c, 1));
+  assert.equal(conversations(data, [{ user_id: 5002, display_name: "Kiran" }]).list.some((x) => x.body.includes("5002:")), false, "opted-out people are never uploaded");
+
+  await send(mk("hi", { chat: chat7, from: a }));
+  await send(mk("hi", { chat: chat7, from: k }));
+  assert.equal(await OLD.find(env.DB, c, "remember goa scooter?", ""), null, "off until an import is done");
+  env.DB.raw("INSERT INTO settings (key, value) VALUES ('old_common:-700', '" + JSON.stringify(common) + "')");
+  const ask = async (text) => { await send(mention("@funny_bot " + text, { chat: chat7, from: k })); return prompt()[1].content; };
+  const p1 = await ask("Goa trip gurthunda?");
+  assert.match(p1, /REAL MEMORIES[\s\S]*\(May 2019\)\n\[Arjun\]: Goa trip lo scooter padipoyindi/);
+  assert.match(await ask("scooter ki helmet pettuko"), /REAL MEMORIES/, "two matching words are enough without asking");
+  assert.doesNotMatch(await ask("new scooter konna"), /REAL MEMORIES|OLD CHAT/, "one shared word is not");
+  assert.doesNotMatch(await ask("ivala movie time enti"), /REAL MEMORIES/, "common words don't trigger it");
+  assert.match(await ask("remember that Paris wedding dance?"), /found nothing on it/);
+  assert.doesNotMatch(await ask("feeling sad, goa scooter"), /REAL MEMORIES/, "not when someone is sad");
+  assert.match(await ask("Goa in 2020 gurthunda?"), /found nothing on it/, "a year narrows it");
+  assert.doesNotMatch(await ask('goa" OR scooter* NEAR( helmet)'), /undefined/, "search signs are harmless");
+
+  // /forgetme hides old lines at once, then deletes them; also lines that name the person.
+  env.DB.raw("UPDATE old_chat SET body = body || char(10) || '5002: Arjun beach lo dance chesadu' WHERE rowid = 1");
+  await send(cmd("/forgetme", { chat: chat7, from: a }));
+  const hidden = memoryText(await OLD.find(env.DB, c, "remember goa scooter helmet beach", ""), [], env.DB.q("SELECT * FROM people WHERE chat_id = -700"));
+  assert.match(hidden, /helmet kuda ledu/);
+  assert.doesNotMatch(hidden, /padipoyindi|Arjun/);
+  for (let i = 0; i < 40 && env.DB.q("SELECT 1 FROM settings WHERE key LIKE 'old_purge:%'").length; i++) await OLD.purge(env, 4);
+  const left = env.DB.q("SELECT body FROM old_chat").map((r) => r.body).join("\n");
+  assert.ok(!left.includes("5001:") && !left.includes("Arjun") && left.includes("helmet"), "really deleted, others kept");
+  assert.equal(env.DB.q("SELECT * FROM settings WHERE key LIKE 'old_purge:%:5001'").length, 0, "clean-up finishes");
+  console.log("old chat memory ok");
+}
 console.log("All tests passed ✅");

@@ -39,11 +39,15 @@ const HI = ["hai", "kya", "nahi", "bhai", "yaar", "mera", "kuch", "hoga", "kar",
 const pad = (s) => ` ${String(s || "").toLowerCase().replace(/\s+/g, " ")} `;
 // Plain words match at a word start (short ones as whole words, so "dar" doesn't hit "order";
 // longer ones as prefixes, so "fail" hits "failed"). Phrases and emoji match anywhere.
-const RX = new Map();
+// Plain string search: building a pattern per word cost more processor time than the free plan likes.
+const letter = (c) => c >= 97 && c <= 122; // NaN (start or end of the text) is not a letter
 function has(text, w) {
-  if (!/^[a-z']+$/.test(w)) return text.includes(w);
-  if (!RX.has(w)) RX.set(w, new RegExp(`(^|[^a-z])${w}${w.length <= 4 ? "(?![a-z])" : ""}`));
-  return RX.get(w).test(text);
+  let i = text.indexOf(w);
+  if (i < 0 || !/^[a-z']+$/.test(w)) return i >= 0;
+  for (; i >= 0; i = text.indexOf(w, i + 1)) {
+    if (!letter(text.charCodeAt(i - 1)) && (w.length > 4 || !letter(text.charCodeAt(i + w.length)))) return true;
+  }
+  return false;
 }
 const hits = (text, words) => words.reduce((n, w) => n + (has(text, w) ? 1 : 0), 0);
 // Small deterministic hash so the same message always picks the same memes (testable), but
@@ -78,27 +82,33 @@ export function pickMemes(message, recent = [], n = 3, bank = MEMES) {
   const used = pad(recent.join(" "));
   const said = pad(message);
   const scored = bank
-    .filter(([line]) => !used.includes(line.toLowerCase().slice(0, 14)))
-    .map((m, i) => {
+    .map((m) => {
       const [line, src, l, tags] = m;
       let score = tags.split(/\s+/).reduce((s, t) => s + (moods[t] || 0), 0);
       // They named the exact movie/show/actor ("naruto", "breaking bad"): its lines go first.
       if (named(src, said)) score += 6;
       if (score && (l === lang || l === "any" || (l === "en" && lang === "any"))) score += 1;
       if (score && m[5]) score += 1; // added by the group (/meme or dashboard): their own jokes first
-      return { m, score: score + hash(message + line) * 0.9, matched: score > 0 };
+      return { m, score };
     })
+    .filter(({ m, score }) => score > 0 && !used.includes(m[0].toLowerCase().slice(0, 14)))
+    .map(({ m, score }) => ({ m, score: score + hash(message + m[0]) * 0.9 }))
     .sort((a, b) => b.score - a.score);
-  const picked = scored.filter((x) => x.matched).slice(0, n);
+  const picked = scored.slice(0, n);
   return { moods: Object.keys(moods).sort((a, b) => moods[b] - moods[a]), memes: picked.map((x) => x.m) };
 }
 
 // True when the meme's source (minus filler like "meme", "fans", "films") appears in the message.
 const FILLER = /\b(meme|memes|fans|films|the|movie|series|\(.*?\))\b/gi;
+const KEYS = new Map();
 function named(src, said) {
-  const key = src.replace(FILLER, " ").replace(/[^a-z0-9 ]/gi, " ").replace(/\s+/g, " ").trim().toLowerCase();
-  if (key.length < 4 || /^(everyday|internet|viral|gaming|office|dev|tech|gym|cricket|hyderabad|slang)/.test(key)) return false;
-  return said.includes(" " + key + " ");
+  let key = KEYS.get(src);
+  if (key === undefined) {
+    key = src.replace(FILLER, " ").replace(/[^a-z0-9 ]/gi, " ").replace(/\s+/g, " ").trim().toLowerCase();
+    if (key.length < 4 || /^(everyday|internet|viral|gaming|office|dev|tech|gym|cricket|hyderabad|slang)/.test(key)) key = "";
+    KEYS.set(src, key);
+  }
+  return !!key && said.includes(" " + key + " ");
 }
 
 export function memesText(picked) {

@@ -14,6 +14,7 @@ import { askLLM, callProvider, usageRow, PROVIDERS } from "./llm.js";
 import { MEMBERS, istToday } from "./members.js";
 import { parseCommand, naturalCommand, handleCommand } from "./commands.js";
 import { LOOP, lessonsText, reviewAll } from "./loop.js";
+import { OLD, memoryText } from "./oldchat.js";
 import { importApi } from "./import.js";
 import { REMINDERS } from "./reminders.js";
 import { NOTES, notesText, learnAll, learnChat } from "./learn.js";
@@ -37,6 +38,7 @@ const TEN_MINUTE_JOBS = {
   3: ["learning", (env) => learnAll(env)],
   5: ["review", (env) => reviewAll(env)],
   7: ["people backfill", (env) => PEOPLE.backfill(env)],
+  8: ["old chat clean-up", (env) => OLD.purge(env)],
 };
 const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
 
@@ -238,7 +240,7 @@ async function labApi(request, env) {
   const msg = { from, chat: { id: target.chat_id, type: "supergroup" }, text, reply_to_message: repliedToBot && lastBot ? { text: lastBot.text, from: { username: botName } } : undefined };
   const userText = cleanText(text, botName);
   const persona = buildPersona(botName, { seed: userText, comeback: isRoastingBot(userText, repliedToBot), name: identityName(env) });
-  const messages = buildMessages(msg, userText, botName, hist, persona, members, await customMemes(env.DB), people, await NOTES.list(env.DB, target.chat_id), Array.isArray(body.lessons) ? body.lessons : (await LOOP.current(env.DB, target.chat_id)).lessons);
+  const messages = buildMessages(msg, userText, botName, hist, persona, members, await customMemes(env.DB), people, await NOTES.list(env.DB, target.chat_id), Array.isArray(body.lessons) ? body.lessons : (await LOOP.current(env.DB, target.chat_id)).lessons, await OLD.find(env.DB, target.chat_id, userText, msg.reply_to_message?.text, botName));
   const models = (Array.isArray(body.models) ? body.models : []).slice(0, 8);
   const rows = [];
   const results = await Promise.all(models.map(async (id) => {
@@ -391,13 +393,14 @@ export async function handleUpdate(update, env, received = Date.now()) {
       ...(msg.is_topic_message ? { message_thread_id: msg.message_thread_id } : {}),
     }).catch(() => {});
     await scored;
-    const [history, members, people, added, notes, loop] = await Promise.all([
+    const [history, members, people, added, notes, loop, found] = await Promise.all([
       isGroup ? MEMORY.recent(env.DB, msg.chat.id, threadId) : [],
       isGroup ? MEMBERS.list(env.DB, msg.chat.id) : [],
       isGroup ? PEOPLE.list(env.DB, msg.chat.id) : [],
       customMemes(env.DB),
       isGroup ? NOTES.list(env.DB, msg.chat.id) : [],
       isGroup && env.DB ? LOOP.current(env.DB, msg.chat.id) : { id: 0, lessons: [] },
+      isGroup ? OLD.find(env.DB, msg.chat.id, cleanText(msg.text, botName), msg.reply_to_message?.text, botName) : null,
     ]);
     // Save this message (after reading history, so it isn't listed twice) while the AI thinks.
     const saving = isGroup ? MEMORY.save(env.DB, userRow) : null;
@@ -406,7 +409,7 @@ export async function handleUpdate(update, env, received = Date.now()) {
     const userText = cleanText(msg.text, botName);
     const comeback = isRoastingBot(userText, repliedToBot);
     const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""), { seed: userText, comeback, name: identityName(env) });
-    const prompt = buildMessages(msg, userText, botName, history, persona, members, added, people, notes, loop.lessons);
+    const prompt = buildMessages(msg, userText, botName, history, persona, members, added, people, notes, loop.lessons, found);
     const { mode, text: replyText, retried } = await freshReply((m, s) => askLLM(env, m, s), prompt, history, msg, userText, members, stats);
     stats.note = [mode, retried && "retried a repeat"].filter(Boolean).join(", ") || null;
     await Promise.all([typing, saving, seen]);
@@ -514,7 +517,7 @@ export function cleanText(text, botName) {
 }
 
 // Builds the prompt: persona + recent group chat + the message to answer.
-export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName), members = [], addedMemes = [], people = [], notes = [], lessons = []) {
+export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName), members = [], addedMemes = [], people = [], notes = [], lessons = [], found = null) {
   const everyone = roster(members, people);
   const realName = displayName(msg.from);
   const nick = everyone.find((p) => p.id === msg.from?.id)?.nick;
@@ -528,6 +531,8 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
   const involved = [msg.from?.id, msg.reply_to_message?.from?.id, ...mentionedPeople(userText, everyone).map((p) => p.id)];
   const learned = notesText(notes, everyone, involved);
   if (learned) parts.push(learned);
+  const memory = memoryText(found, everyone, people);
+  if (memory && !found.asks) parts.push(memory);
   parts.push(`YOUR MOOD TODAY: ${moodToday()} (a light flavour, never over the MODE).`);
   const today = istToday();
   const bdays = members.filter((p) => p.bday_day === today.day && p.bday_month === today.month);
@@ -586,6 +591,7 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
 - Don't open with their name. Skip 💀.`);
   const about = mentioned(userText, everyone);
   if (about) parts.push(about);
+  if (memory && found.asks) parts.push(memory); // they asked about the past: right next to the question, or the AI overlooks it
   parts.push(`NOW REPLY TO ${who}:\n${tidy(userText)}`);
   if (lessons.length) parts.push(lessonsText(lessons));
   parts.push(FORMAT);

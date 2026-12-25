@@ -8,6 +8,7 @@ import { REMINDERS, REMIND, MAX_PENDING, parseWhen, parseZone, showTime } from "
 import { catchUp, CATCHUP } from "./catchup.js";
 import { NOTES, teach, learnChat, MAX_TAUGHT } from "./learn.js";
 import { LOOP } from "./loop.js";
+import { OLD } from "./oldchat.js";
 import { CENTRAL } from "./time.js";
 import { parseLine, tagMemes, addMemes, countToday, findMeme, removeMeme, listMemes, builtInCount, DAILY_LIMIT } from "./meme-store.js";
 
@@ -18,7 +19,8 @@ const IN_DM = new Set(["remind", "reminders", "unremind", "timezone"]);
 export function naturalCommand(text) {
   if (REMIND.test(text)) return { cmd: "remind", arg: text };
   const t = text.trim().match(/^(?:please\s+)?(?:learn|remember|note)\s+(?:that|this)\b[\s:,-]*(.*)$/is) || text.trim().match(/^(?:idi\s+)?(?:gurthu|gurtu)\s*pett?uko\b[\s:,-]*(.*)$/is);
-  if (t) return { cmd: "learn", arg: t[1].trim(), natural: true };
+  // "remember that Goa trip?" asks about the past (see oldchat.js), it doesn't teach.
+  if (t && !/\?\s*$/.test(text)) return { cmd: "learn", arg: t[1].trim(), natural: true };
   if (text.length < 70 && CATCHUP.test(text)) return { cmd: "catchup", arg: "" };
   return null;
 }
@@ -203,7 +205,7 @@ export async function handleCommand(msg, env, { cmd, arg, natural }, displayName
   if (cmd === "forgetme") {
     const nick = (await MEMBERS.list(env.DB, chatId)).find((m) => m.user_id === me.id)?.nickname;
     const gone = await MEMBERS.forget(env.DB, chatId, me.id);
-    await Promise.all([PEOPLE.forget(env.DB, chatId, me), NOTES.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick]), LOOP.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick])]);
+    await Promise.all([PEOPLE.forget(env.DB, chatId, me), NOTES.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick]), LOOP.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick]), OLD.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick])]);
     return reply(`Deleted ✅ ${gone ? "Nee nickname, birthday, notes, messages anni marchipoyanu." : "Nee messages, notes anni marchipoyanu."} I won't learn about you anymore (/learnme to undo).`);
   }
 

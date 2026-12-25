@@ -238,6 +238,7 @@ function msgCard(){
  if(!m)return panel("02","forum","Messages processed",sub,'<div class="empty">'+icon("hourglass_empty")+'Waiting for the first count.</div>');
  return panel("02","forum","Messages processed",sub,'<div class="big">'+full(m.total)+'<small>all time</small></div>'+
   '<div class="stats"><div><b>'+full(m.today)+'</b><span>Today (UTC day)</span></div><div><b>'+full(m.live)+'</b><span>Live from the chat</span></div><div><b>'+full(m.imported)+'</b><span>Old chat import</span></div><div><b>'+full(m.replies)+'</b><span>AI replies sent</span></div></div>'+
+  (m.searchable?'<p class="small muted" style="margin:12px 0 0">'+full(m.searchable)+' old messages are stored as searchable memory.</p>':'')+
   '<div class="chart" id="msgd" style="margin-top:14px"></div>'+
   (m.before?'<p class="small muted" style="margin:10px 0 0">Counted live since '+esc(usage.cloudflare.since||"today")+'. The '+full(m.before)+' live messages before that are an estimate.</p>':''));
 }
