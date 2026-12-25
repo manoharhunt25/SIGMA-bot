@@ -1,8 +1,8 @@
 // Short-term chat memory in Cloudflare D1 (free tier).
 // Keeps only the last KEEP messages per chat/topic; older ones are deleted on every save.
 
-export const KEEP = 40; // stored per chat/topic
-export const SHOW = 25; // sent to the AI as context
+export const KEEP = 150; // stored per chat/topic (catch-up summaries and learning read these)
+export const SHOW = 50; // sent to the AI as context
 
 export const MEMORY = {
   async save(db, m) {
@@ -27,7 +27,7 @@ export const MEMORY = {
     }
   },
 
-  async recent(db, chatId, threadId) {
+  async recent(db, chatId, threadId, limit = SHOW) {
     if (!db) return [];
     try {
       const { results } = await db
@@ -35,7 +35,7 @@ export const MEMORY = {
           `SELECT user_name, is_bot, reply_to_name, text FROM messages
            WHERE chat_id = ?1 AND thread_id IS ?2 ORDER BY id DESC LIMIT ?3`,
         )
-        .bind(chatId, threadId, SHOW)
+        .bind(chatId, threadId, limit)
         .all();
       return (results || []).reverse(); // oldest first
     } catch (e) {

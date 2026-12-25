@@ -2,11 +2,12 @@
 import { buildPersona } from "./persona.js";
 import { askLLM } from "./llm.js";
 import { MEMBERS, istToday } from "./members.js";
+import { botName as identityName } from "./identity.js";
 import { tg, escapeHtml } from "./telegram.js";
 import { recordCalls } from "./usage.js";
 
 function persona(env) {
-  return buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""), { clean: true });
+  return buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""), { clean: true, name: identityName(env) });
 }
 
 async function write(env, instruction, fallback, stats = {}) {

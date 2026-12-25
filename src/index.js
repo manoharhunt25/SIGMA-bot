@@ -2,13 +2,22 @@
 // Replies only when @mentioned or when someone replies to one of its messages.
 // Remembers the last few group messages (Cloudflare D1) so it understands the context.
 
-import { buildPersona, isRoastingBot, setSpice, spiceOn } from "./persona.js";
+import { buildPersona, isRoastingBot, setSpice, spiceOn, swearFor, hasSpice } from "./persona.js";
 import { pickMemes, memesText, MEMES, MOOD_WORDS } from "./memes.js";
 import { parseBatch, tagMemes, addMemes, listMemes, removeMeme, customMemes, builtInCount, MAX_BATCH } from "./meme-store.js";
-import { MEMORY } from "./memory.js";
+import { MEMORY, SHOW } from "./memory.js";
+import { PEOPLE, BOT_LABEL, roster, rosterText, mentioned, mentionedPeople, label, explainMentions } from "./people.js";
+import { FORMAT, splitMode } from "./modes.js";
+import { wornOut, isRepeat } from "./repeat.js";
+import { EXAMPLES } from "./examples.js";
 import { askLLM, callProvider, usageRow, PROVIDERS } from "./llm.js";
 import { MEMBERS, istToday } from "./members.js";
-import { parseCommand, handleCommand } from "./commands.js";
+import { parseCommand, naturalCommand, handleCommand } from "./commands.js";
+import { importApi } from "./import.js";
+import { REMINDERS } from "./reminders.js";
+import { NOTES, notesText, learnAll, learnChat } from "./learn.js";
+import { botName as identityName, moodToday } from "./identity.js";
+import { wishFestivals, festivalNote, festivalsOf, writeWish, wishHtml } from "./festivals.js";
 import { wishBirthdays, welcome } from "./greetings.js";
 import { tg, COMMANDS } from "./telegram.js";
 import { EVENTS } from "./events.js";
@@ -17,6 +26,7 @@ import { healthReport, DASHBOARD_HTML, chainModels } from "./health.js";
 import { checkAndAlert, sendAlert } from "./alerts.js";
 
 const BIRTHDAY_CRON = "30 18 * * *";
+const MINUTE_CRON = "* * * * *"; // reminders
 const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
 
 export default {
@@ -66,7 +76,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/dashboard") {
       return new Response(DASHBOARD_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     }
-    if (url.pathname === "/api/health" || url.pathname === "/api/alert-test" || url.pathname === "/api/usage" || url.pathname.startsWith("/api/memes") || url.pathname === "/api/lab") {
+    if (url.pathname === "/api/health" || url.pathname === "/api/alert-test" || url.pathname === "/api/usage" || url.pathname.startsWith("/api/memes") || url.pathname === "/api/lab" || url.pathname === "/api/import") {
       const key = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
       const want = env.DASHBOARD_KEY || env.WEBHOOK_SECRET;
       if (!want || key !== want) return new Response("Forbidden", { status: 403 });
@@ -78,6 +88,7 @@ export default {
       }
       if (url.pathname.startsWith("/api/memes")) return memesApi(request, url, env);
       if (url.pathname === "/api/lab") return labApi(request, env);
+      if (url.pathname === "/api/import") return importApi(request, env);
       if (url.pathname === "/api/usage") {
         // Light endpoint for the live quota widget (polled every 15 s while the dashboard is open).
         const report = await usageReport(env, chainModels(env));
@@ -93,10 +104,18 @@ export default {
   // Crons (see wrangler.toml): health alerts every 10 min, birthday wishes at 00:00 IST.
   async scheduled(event, env, ctx) {
     env = cleanEnv(env);
-    if (event.cron !== BIRTHDAY_CRON) {
-      ctx.waitUntil(checkAndAlert(env).catch((e) => console.error("alert check failed", e)));
+    if (event.cron === MINUTE_CRON) {
+      ctx.waitUntil(REMINDERS.sendDue(env).catch((e) => console.error("reminders failed", e)));
       return;
     }
+    if (event.cron !== BIRTHDAY_CRON) {
+      ctx.waitUntil(learnAll(env).catch((e) => console.error("learning failed", e)));
+      ctx.waitUntil(checkAndAlert(env).catch((e) => console.error("alert check failed", e)));
+      ctx.waitUntil(wishFestivals(env).catch((e) => console.error("festival wishes failed", e)));
+      ctx.waitUntil(PEOPLE.backfill(env).catch((e) => console.error("people backfill failed", e)));
+      return;
+    }
+    ctx.waitUntil(REMINDERS.cleanUp(env.DB).catch((e) => console.error("reminder clean-up failed", e)));
     ctx.waitUntil(
       (async () => {
         const started = Date.now();
@@ -132,28 +151,72 @@ async function labApi(request, env) {
     }
     return Response.json(out);
   }
+  // { announce: "text" }: the only lab call that posts, once, to the bot's group.
+  if (body.announce) {
+    const { results } = await env.DB.prepare("SELECT DISTINCT chat_id FROM messages WHERE chat_id < ?1").bind(0).all();
+    if (results?.length !== 1) return Response.json({ error: "needs exactly one group" }, { status: 400 });
+    const sent = await tg(env, "sendMessage", { chat_id: results[0].chat_id, text: String(body.announce).slice(0, 4000), parse_mode: "HTML" });
+    return Response.json({ ok: !!sent?.ok, error: sent?.ok ? null : sent?.description || "send failed" });
+  }
+  // { menu: true }: refresh the "/" menu after adding a command.
+  if (body.menu) {
+    const r = await Promise.all([{ type: "all_group_chats" }, { type: "default" }].map((scope) => tg(env, "setMyCommands", { commands: COMMANDS, scope })));
+    return Response.json({ ok: r.every((m) => m?.ok) });
+  }
+  // { learn: true }: preview what it would learn, saved nowhere.
+  if (body.learn) {
+    const { results } = await env.DB.prepare("SELECT DISTINCT chat_id FROM messages WHERE chat_id < ?1 LIMIT 1").bind(0).all();
+    return Response.json({ notes: results?.[0] ? await learnChat(env, results[0].chat_id, { force: true, dry: true }) : [] });
+  }
+  // { festival: "ugadi" }: preview a wish without sending it.
+  if (body.festival) {
+    const y = new Date().getUTCFullYear();
+    const f = [...festivalsOf(y), ...festivalsOf(y + 1)].filter((x) => x.id === body.festival).pop();
+    if (!f) return Response.json({ error: "unknown festival" }, { status: 404 });
+    const stats = {};
+    const text = await writeWish(env, f, stats);
+    await recordCalls(env.DB, stats.calls, "lab");
+    return Response.json({ wish: wishHtml(f, text), at: new Date(f.at).toISOString() });
+  }
+  // { say, from }: try a made-up message from a member on top of the latest real chat. Nothing is sent to the group.
   const prefix = String(body.text || "").slice(0, 60);
-  const target = (await env.DB.prepare("SELECT * FROM messages WHERE is_bot = 0 AND text LIKE ?1 ORDER BY id DESC LIMIT 1").bind(prefix + "%").all()).results?.[0];
+  const find = body.say
+    ? env.DB.prepare("SELECT * FROM messages WHERE is_bot = 0 AND (?1 = '' OR user_name = ?1) ORDER BY id DESC LIMIT 1").bind(String(body.from || ""))
+    : env.DB.prepare("SELECT * FROM messages WHERE is_bot = 0 AND text LIKE ?1 ORDER BY id DESC LIMIT 1").bind(prefix + "%");
+  const target = (await find.all()).results?.[0];
   if (!target) return Response.json({ error: "message not found" }, { status: 404 });
-  const hist = (await env.DB.prepare("SELECT user_name, is_bot, reply_to_name, text FROM messages WHERE chat_id = ?1 AND thread_id IS ?2 AND id < ?3 ORDER BY id DESC LIMIT 25").bind(target.chat_id, target.thread_id, target.id).all()).results.reverse();
-  const people = await MEMBERS.list(env.DB, target.chat_id);
+  const before = body.say ? Number.MAX_SAFE_INTEGER : target.id;
+  const text = body.say ? String(body.say).slice(0, 500) : target.text;
+  const hist = (await env.DB.prepare("SELECT user_name, is_bot, reply_to_name, text FROM messages WHERE chat_id = ?1 AND thread_id IS ?2 AND id < ?3 ORDER BY id DESC LIMIT ?4").bind(target.chat_id, target.thread_id, before, SHOW).all()).results.reverse();
+  const [members, people] = await Promise.all([MEMBERS.list(env.DB, target.chat_id), PEOPLE.list(env.DB, target.chat_id)]);
   const botName = (env.BOT_USERNAME || "YourBot").replace(/^@/, "").toLowerCase();
   const lastBot = [...hist].reverse().find((h) => h.is_bot);
-  const repliedToBot = target.reply_to_name === "YOU (the bot)" || /bot/i.test(target.reply_to_name || "");
-  const msg = { from: { first_name: target.user_name }, chat: { id: target.chat_id, type: "supergroup" }, text: target.text, reply_to_message: repliedToBot && lastBot ? { text: lastBot.text, from: { username: botName } } : undefined };
-  const userText = cleanText(target.text, botName);
-  const persona = buildPersona(botName, { seed: userText, comeback: isRoastingBot(userText, repliedToBot) });
-  const messages = buildMessages(msg, userText, botName, hist, persona, people, await customMemes(env.DB));
+  const repliedToBot = !body.say && target.reply_to_name === BOT_LABEL;
+  const from = { id: roster(members, people).find((p) => p.name === target.user_name)?.id, first_name: target.user_name };
+  const msg = { from, chat: { id: target.chat_id, type: "supergroup" }, text, reply_to_message: repliedToBot && lastBot ? { text: lastBot.text, from: { username: botName } } : undefined };
+  const userText = cleanText(text, botName);
+  const persona = buildPersona(botName, { seed: userText, comeback: isRoastingBot(userText, repliedToBot), name: identityName(env) });
+  const messages = buildMessages(msg, userText, botName, hist, persona, members, await customMemes(env.DB), people, await NOTES.list(env.DB, target.chat_id));
   const models = (Array.isArray(body.models) ? body.models : []).slice(0, 8);
+  const rows = [];
   const results = await Promise.all(models.map(async (id) => {
     const [name, ...rest] = String(id).split(":");
     if (!PROVIDERS[name]) return { id, error: "unknown provider" };
+    const model = rest.join(":");
+    let error = null;
     const t = Date.now();
-    const r = await callProvider(name, env, messages, rest.join(":"), 20000);
-    return { id, ms: Date.now() - t, text: r.text || null, error: r.text ? null : String(r.error).slice(0, 200), row: usageRow(name, rest.join(":"), r, Date.now() - t) };
+    const r = await freshReply(async (m, stats) => {
+      const at = Date.now();
+      const x = await callProvider(name, env, m, model, 20000);
+      rows.push(usageRow(name, model, x, Date.now() - at));
+      if (x.text) stats.model = model;
+      else error = String(x.error).slice(0, 200);
+      return x.text;
+    }, messages, hist, msg, userText, members);
+    return { id, ms: Date.now() - t, mode: r.mode, retried: !!r.retried, text: r.text || null, error: r.text ? null : error };
   }));
-  await recordCalls(env.DB, results.filter((r) => r.row).map((r) => r.row), "lab");
-  return Response.json({ message: target.text, comeback: isRoastingBot(userText, repliedToBot), results: results.map(({ row, ...r }) => r) });
+  await recordCalls(env.DB, rows, "lab");
+  return Response.json({ message: text, from: target.user_name, results, ...(body.showPrompt ? { prompt: messages[1].content } : {}) });
 }
 
 async function memesApi(request, url, env) {
@@ -239,20 +302,35 @@ export async function handleUpdate(update, env, received = Date.now()) {
   }
 
   const threadId = msg.is_topic_message ? msg.message_thread_id : null;
+  const repliedToBot = msg.reply_to_message?.from?.username?.toLowerCase() === botName;
+  // Learn who's who from the sender and from whoever they replied to.
+  const seen = isGroup ? PEOPLE.saw(env.DB, msg.chat.id, [msg.from, repliedToBot ? null : msg.reply_to_message?.from]) : null;
   const userRow = {
     chatId: msg.chat.id,
     threadId,
     messageId: msg.message_id,
     userName: displayName(msg.from),
     isBot: false,
-    replyToName: msg.reply_to_message ? displayName(msg.reply_to_message.from) : null,
+    // The bot's own Telegram name must not look like another person in the chat history.
+    replyToName: msg.reply_to_message ? (repliedToBot ? BOT_LABEL : displayName(msg.reply_to_message.from)) : null,
     text: msg.text,
   };
 
   if (!shouldReply(msg, botName)) {
-    // Not for us: just remember it (only the last ~40 per chat/topic are kept).
-    if (isGroup) await MEMORY.save(env.DB, userRow);
+    // Not for us: just remember it (only the last ~150 per chat/topic are kept).
+    if (isGroup) await Promise.all([seen, MEMORY.save(env.DB, userRow)]);
     return;
+  }
+
+  // "remind me at 8pm…" / "what did I miss?" in plain words.
+  const natural = env.DB && isAsk(msg, isGroup) ? naturalCommand(cleanText(msg.text, botName)) : null;
+  if (natural) {
+    return track(env, "command", msg, deliveryMs, received, async (stats) => {
+      stats.note = "/" + natural.cmd;
+      const r = await handleCommand(msg, env, natural, displayName);
+      await Promise.all([seen, isGroup ? MEMORY.save(env.DB, userRow) : null]);
+      return r?.ok !== false;
+    });
   }
 
   return track(env, "reply", msg, deliveryMs, received, async (stats) => {
@@ -262,21 +340,24 @@ export async function handleUpdate(update, env, received = Date.now()) {
       action: "typing",
       ...(msg.is_topic_message ? { message_thread_id: msg.message_thread_id } : {}),
     }).catch(() => {});
-    const [history, people, added] = await Promise.all([
+    const [history, members, people, added, notes] = await Promise.all([
       isGroup ? MEMORY.recent(env.DB, msg.chat.id, threadId) : [],
       isGroup ? MEMBERS.list(env.DB, msg.chat.id) : [],
+      isGroup ? PEOPLE.list(env.DB, msg.chat.id) : [],
       customMemes(env.DB),
+      isGroup ? NOTES.list(env.DB, msg.chat.id) : [],
     ]);
     // Save this message (after reading history, so it isn't listed twice) while the AI thinks.
     const saving = isGroup ? MEMORY.save(env.DB, userRow) : null;
     console.log(JSON.stringify({ replyingIn: msg.chat?.type, chatId: msg.chat?.id, thread: threadId, history: history.length, deliveryMs }));
 
     const userText = cleanText(msg.text, botName);
-    const comeback = isRoastingBot(userText, msg.reply_to_message?.from?.username?.toLowerCase() === botName);
-    const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""), { seed: userText, comeback });
-    if (comeback) stats.note = "comeback mode";
-    const replyText = await askLLM(env, buildMessages(msg, userText, botName, history, persona, people, added), stats);
-    await Promise.all([typing, saving]);
+    const comeback = isRoastingBot(userText, repliedToBot);
+    const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""), { seed: userText, comeback, name: identityName(env) });
+    const prompt = buildMessages(msg, userText, botName, history, persona, members, added, people, notes);
+    const { mode, text: replyText, retried } = await freshReply((m, s) => askLLM(env, m, s), prompt, history, msg, userText, members, stats);
+    stats.note = [mode, retried && "retried a repeat"].filter(Boolean).join(", ") || null;
+    await Promise.all([typing, saving, seen]);
     if (!replyText) {
       stats.note = "no AI answered";
       return false;
@@ -286,7 +367,8 @@ export async function handleUpdate(update, env, received = Date.now()) {
       chat_id: msg.chat.id,
       // Keep the reply in the same topic when the group uses topics.
       ...(msg.is_topic_message ? { message_thread_id: msg.message_thread_id } : {}),
-      text: replyText.slice(0, 4000),
+      // Telegram shows markdown literally: drop **bold** / __underline__ markers the model sometimes adds.
+      text: replyText.replace(/\*\*(.+?)\*\*|__(.+?)__/g, "$1$2").slice(0, 4000),
       reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
     });
     if (!sent?.ok) stats.note = "telegram: " + String(sent?.description || "send failed").slice(0, 150);
@@ -297,7 +379,7 @@ export async function handleUpdate(update, env, received = Date.now()) {
         chatId: msg.chat.id,
         threadId,
         messageId: sent?.result?.message_id ?? 0,
-        userName: "YOU (the bot)",
+        userName: BOT_LABEL,
         isBot: true,
         replyToName: displayName(msg.from),
         text: replyText,
@@ -306,6 +388,31 @@ export async function handleUpdate(update, env, received = Date.now()) {
     return !!sent?.ok;
   });
 }
+
+// Asks the AI and removes the MODE line. If the reply recycles the bot's recent jokes, asks once more
+// (only then, so normal replies still cost one call).
+export async function freshReply(ask, prompt, history, msg, userText, members = [], stats = {}) {
+  const started = Date.now();
+  const first = splitMode(await ask(prompt, stats));
+  const mine = botTexts(history);
+  const worn = wornOut(mine, allowedWords(msg, userText, members));
+  // Also catches copying an example reply word for word, and Telugu/Hindi script (must be English letters).
+  const script = INDIC.test(first.text);
+  const repeat = first.text && (script || isRepeat(first.text, mine, worn) || isRepeat(first.text, EXAMPLES.map((x) => x.reply), []));
+  // Skip the second try when the first was slow: Cloudflare stops background work after ~30 s.
+  if ((first.text && !repeat) || Date.now() - started > 8000 || (!first.text && !first.mode)) return first;
+  const again = {};
+  const note = `Your draft was: "${first.text}"\n${script ? "Write Telugu and Hindi in ENGLISH LETTERS only." : "That repeats jokes you already made."} Write a completely different reply to the same message: new subject, new punchline, same MODE rules and ANSWER FORMAT.`;
+  const second = splitMode(await ask([...prompt, { role: "user", content: note }], again));
+  stats.calls = [...(stats.calls || []), ...(again.calls || [])];
+  stats.llmMs = Date.now() - started;
+  // askLLM returns its "too many jokes" line when out of quota: keep the first draft then.
+  return second.text && again.model && !(INDIC.test(second.text) && !script) ? { ...second, retried: true } : first;
+}
+const INDIC = /[\u0900-\u0D7F]/;
+const botTexts = (history) => history.filter((h) => h.is_bot).slice(-8).map((h) => h.text);
+// Words that are never "overused": what the person just said, and their own name and nickname.
+const allowedWords = (msg, userText, members = []) => [userText, msg.reply_to_message?.text, displayName(msg.from), members.find((m) => m.user_id === msg.from?.id)?.nickname].join(" ");
 
 // Runs one piece of work and records how it went (for the health dashboard).
 async function track(env, kind, msg, deliveryMs, received, work) {
@@ -320,6 +427,9 @@ async function track(env, kind, msg, deliveryMs, received, work) {
   }
   await Promise.all([EVENTS.finish(env.DB, id, { ...stats, ok, totalMs: Date.now() - received }), recordCalls(env.DB, stats.calls, "reply")]);
 }
+
+// Catch-up needs a group; reminders work in a DM too.
+const isAsk = (msg, isGroup) => isGroup || naturalCommand(msg.text)?.cmd === "remind";
 
 export function displayName(user) {
   if (!user) return "someone";
@@ -347,36 +457,47 @@ export function cleanText(text, botName) {
 }
 
 // Builds the prompt: persona + recent group chat + the message to answer.
-export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName), people = [], addedMemes = []) {
-  const nickOf = new Map(people.filter((p) => p.nickname).map((p) => [p.user_id, p.nickname]));
+export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName), members = [], addedMemes = [], people = [], notes = []) {
+  const everyone = roster(members, people);
   const realName = displayName(msg.from);
-  const who = nickOf.has(msg.from?.id) ? `${realName} (nickname: ${nickOf.get(msg.from.id)})` : realName;
+  const nick = everyone.find((p) => p.id === msg.from?.id)?.nick;
+  const who = nick ? `${realName} (nickname: ${nick})` : realName;
+  const tidy = (t) => explainMentions(t, everyone, botName);
   const parts = [];
 
-  const named = people.filter((p) => p.nickname);
-  if (named.length) {
-    parts.push(`GROUP MEMBERS' NICKNAMES (call people by these):\n${named.map((p) => `- ${p.display_name} = "${p.nickname}"`).join("\n")}`);
-  }
+  const whoIsWho = rosterText(everyone, botName);
+  if (whoIsWho) parts.push(whoIsWho);
+  // Who is part of this exchange: the sender, whoever they replied to, and anyone they named.
+  const involved = [msg.from?.id, msg.reply_to_message?.from?.id, ...mentionedPeople(userText, everyone).map((p) => p.id)];
+  const learned = notesText(notes, everyone, involved);
+  if (learned) parts.push(learned);
+  parts.push(`YOUR MOOD TODAY: ${moodToday()} (a light flavour, never over the MODE).`);
   const today = istToday();
-  const bdays = people.filter((p) => p.bday_day === today.day && p.bday_month === today.month);
+  const bdays = members.filter((p) => p.bday_day === today.day && p.bday_month === today.month);
   if (bdays.length) {
     parts.push(`TODAY IS THE BIRTHDAY OF: ${bdays.map((p) => p.nickname || p.display_name).join(", ")} 🎂 (work it in if it fits)`);
   }
 
+  const festival = festivalNote();
+  if (festival) parts.push(festival);
+
   if (history.length) {
+    const lastBotLines = new Set(history.filter((h) => h.is_bot).slice(-5));
     const lines = history.map((h) => {
-      const to = h.reply_to_name ? ` (replying to ${h.reply_to_name})` : "";
-      // Long pastes are trimmed: the gist is enough for context and saves tokens.
-      const t = h.text.length > 300 ? h.text.slice(0, 300) + "…" : h.text;
-      return `[${h.user_name}${to}]: ${t}`;
+      const to = h.reply_to_name ? ` (replying to ${label(h.reply_to_name, everyone)})` : "";
+      // Long pastes are trimmed: the gist is enough for context and saves tokens. The bot's own older
+      // replies are cut shorter still, so it follows the people in the chat and doesn't copy itself.
+      const max = h.is_bot && !lastBotLines.has(h) ? 60 : 300;
+      const t = h.text.length > max ? h.text.slice(0, max) + "…" : h.text;
+      return `[${label(h.user_name, everyone)}${to}]: ${tidy(t)}`;
     });
     parts.push(`RECENT GROUP CHAT (oldest first, for context):\n${lines.join("\n")}`);
   }
 
   const quoted = msg.reply_to_message;
   if (quoted?.text) {
-    const qWho = quoted.from?.username?.toLowerCase() === botName ? "YOU (the bot)" : displayName(quoted.from);
-    parts.push(`${who} is replying to this message from ${qWho}:\n"${quoted.text}"`);
+    const qWho = quoted.from?.username?.toLowerCase() === botName ? BOT_LABEL : label(displayName(quoted.from), everyone);
+    parts.push(`${who} is replying to this message from ${qWho}:\n"${tidy(quoted.text)}"`);
   }
 
   const picked = pickMemes(userText, [...history.slice(-8).map((h) => h.text), quoted?.text || ""], 3, addedMemes.length ? [...MEMES, ...addedMemes] : MEMES);
@@ -384,10 +505,32 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
     parts.push(`MEMES THAT FIT THIS MOMENT (mood: ${picked.moods.slice(0, 3).join(", ")}; optional - usually skip, use one only if it lands perfectly):\n${memesText(picked)}`);
   }
 
-  if (isRoastingBot(userText, quoted?.from?.username?.toLowerCase() === botName)) {
-    parts.push(`COMEBACK MODE: ${who} is roasting YOU. Don't apologise or get defensive. Hit back harder but playful, using something specific they said or did in the chat. ONE line.${spiceOn() ? " Use one word from your SWEARING list in it." : ""}`);
+  // Hints only: the AI decides the MODE from the whole chat (modes.js).
+  const maybeRoast = isRoastingBot(userText, quoted?.from?.username?.toLowerCase() === botName);
+  const bot = botTexts(history);
+  if (spiceOn()) {
+    const seed = userText + (msg.message_id ?? "");
+    const word = swearFor(seed, bot, true);
+    const inBanter = swearFor(seed, bot, false, hasSpice([userText, ...history.filter((h) => !h.is_bot).slice(-6).map((h) => h.text)]));
+    parts.push(`SWEARING THIS REPLY: in MODE roast_me or roast_request${inBanter ? " or banter" : ""} you may use "${word}" once, naturally (not as the last word). In every other MODE: no swear words.`);
   }
-  parts.push(`NOW REPLY TO ${who}:\n${userText}`);
+  // Last-second checklist: models copy the style of their own recent replies, so steer right before the reply.
+  const worn = wornOut(bot, allowedWords(msg, userText, members));
+  // Subjects the group talked about a lot, but not in this message or the last few: finished topics.
+  const human = history.filter((h) => !h.is_bot).map((h) => h.text);
+  const old = wornOut(human, `${allowedWords(msg, userText, members)} ${quoted?.text || ""} ${human.slice(-3).join(" ")}`, 10, 3).filter((w) => !worn.includes(w));
+  parts.push(`BEFORE YOU REPLY:
+- Pick the MODE from what they mean.${maybeRoast ? " This message has insult words: check who they are aimed at. It's roast_me only if they are aimed at YOU." : ""}
+- Answer THIS message. Use the chat to understand it, not as a list of things to mention.${worn.length ? `
+- You have overused these lately, so do NOT use them or anything from the same subject (gadgets for a gadget word, and so on): ${worn.join(", ")}.` : ""}${old.length ? `
+- Finished topics, not today's subject. Don't bring them back unless this message is about them: ${old.join(", ")}.` : ""}
+- In MODE support or sad: stay with their news or feelings. No old jokes, no running jokes, no teasing.
+- Never invent facts (times, plans, what someone said). If the chat doesn't say, say so with a joke.
+- Don't open with their name. Skip 💀.`);
+  const about = mentioned(userText, everyone);
+  if (about) parts.push(about);
+  parts.push(`NOW REPLY TO ${who}:\n${tidy(userText)}`);
+  parts.push(FORMAT);
   return [
     { role: "system", content: persona },
     { role: "user", content: parts.join("\n\n") },

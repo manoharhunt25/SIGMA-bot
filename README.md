@@ -20,7 +20,7 @@ flowchart LR
         W["witty-bot Worker<br/>src/index.js"]
         P["Persona + meme bank + examples<br/>src/persona.js, src/examples.js"]
         S[("Secrets<br/>TELEGRAM_BOT_TOKEN<br/>GROQ_API_KEY<br/>WEBHOOK_SECRET")]
-        D[("D1 chat memory<br/>last 40 msgs per chat/topic")]
+        D[("D1 chat memory<br/>last 150 msgs per chat/topic")]
         P -.-> W
         S -.-> W
         W <-->|"save every msg /<br/>read last 25"| D
@@ -50,9 +50,9 @@ sequenceDiagram
     Note over W: The rest runs in the background (ctx.waitUntil)
     W->>W: Should I reply? (mention / reply-to-bot / DM)
     alt not for the bot
-        W->>D: save message (keep last 40)
+        W->>D: save message (keep last 150)
     else for the bot
-        W->>D: read last 25 messages of this chat/topic
+        W->>D: read last 50 messages of this chat/topic
         W->>D: save this message
         W->>G: persona + meme bank + examples + recent chat + message
         G-->>W: reply that fits the conversation
@@ -71,9 +71,12 @@ sequenceDiagram
 | **Worker** (`src/index.js`) | Decides whether to reply, builds the prompt, calls Groq, sends the reply. Stateless: it stores no messages. | Cloudflare Workers |
 | **Persona** (`src/persona.js`) | The personality and rules: read the context first, witty, short, Tenglish/Hinglish, friendly teasing only. | This repo |
 | **Meme bank + examples** (`src/examples.js`) | TFI/Hindi dialogues and meme templates, plus example "perfect replies" that teach the bot its style. **Edit this file to teach it your group's humour.** | This repo |
-| **Chat memory** (`src/memory.js`) | Saves every group text message in Cloudflare D1 and keeps only the last 40 per chat/topic. The last 25 are sent to the AI, so it knows what the group is talking about. | Cloudflare D1 (free) |
+| **Chat memory** (`src/memory.js`) | Saves every group text message in Cloudflare D1 and keeps only the last 150 per chat/topic. The last 50 are sent to the AI, so it knows what the group is talking about. | Cloudflare D1 (free) |
 | **LLM** (`src/llm.js`) | A free fallback chain: **Gemini Flash** (funniest, ~6–8 s) → **Gemini Flash-Lite** (~1 s, used when Flash hits its free daily limit) → `openai/gpt-oss-120b` on **Groq**. Shows "typing…" in the chat while it thinks. | Google AI Studio + Groq |
 | **Members** (`src/members.js`, `src/commands.js`) | Nicknames and birthdays that members set with `/nick` and `/birthday`. The bot calls people by their nicknames. | Cloudflare D1 (free) |
+| **Who's who** (`src/people.js`) | Links each person's Telegram name, @username and nickname, so the bot doesn't treat them as different people or confuse a member with another bot. | Cloudflare D1 (free) |
+| **Message modes** (`src/modes.js`) | Support, roast at the bot, roast request, question, sad or banter. The AI picks one from the context on a hidden first line; the code removes it before sending. | This repo |
+| **Repeat guard** (`src/repeat.js`) | Tells the AI which words it has overused, and asks once more if a reply recycles an old joke. | This repo |
 | **Greetings** (`src/greetings.js`) | Birthday wishes every day at **00:00 IST** (Cloudflare cron trigger, free) and a welcome for new members. Both written fresh by the AI. | Cloudflare Workers |
 | **Health dashboard** (`src/health.js`, `src/dashboard.js`, `src/events.js`, `src/alerts.js`) | `https://<your-subdomain>.workers.dev/dashboard`: bot status, Telegram queue, reply times, failures, AI model checks. Every reply is timed in `bot_events` (no message text). | Cloudflare Workers + D1 |
 | **Secrets** | Bot token, Groq key, Gemini key, webhook secret, dashboard key, stored encrypted in Cloudflare, **never in this repo**. | `wrangler secret` |
@@ -90,6 +93,7 @@ sequenceDiagram
 | Messages from other bots, photos without text | ❌ ignored |
 | Someone joins the group | 👋 welcome message |
 | Midnight IST on someone's saved birthday | 🎂 birthday wish in the group |
+| A festival or holiday starts | 🎉 one wish per group: Indian festivals at 00:00 IST, Christmas at 00:00 US Central, New Year at midnight in both, other US holidays at 9 AM Central |
 
 ### Commands
 
@@ -98,19 +102,39 @@ sequenceDiagram
 | `/nick Bunny` | Set your nickname. The bot calls you by it. |
 | `/birthday 25-12` | Set your birthday (day-month, no year). You get a wish at midnight IST. |
 | `/birthdays` | Show upcoming birthdays. |
-| `/forgetme` | Delete your saved nickname and birthday. |
+| `/remind 8pm call home` | Reminder at that time. Also in plain words: "@bot remind me in 20 min to…", "repu 9am … gurthu cheyyi". Works in DMs too. |
+| `/reminders`, `/unremind 1` | List waiting reminders, cancel one. |
+| `/timezone IST` | Your time zone for reminders (default: US Central, `DEFAULT_TZ` var). Confirmations show Central and IST. |
+| `/catchup` | Summary of what you missed. Also "@bot em miss ayya?" |
+| `/poll Dinner? Biryani, Pizza` | Creates a Telegram poll. |
+| `/festivals` | The next festivals and holidays it will wish for. |
+| `/vibe` | Everything the bot has learned about the group. |
+| `/unlearn <words>` | Delete a wrong note (your own, or any as an admin). |
+| `/forgetme` | Delete everything saved about you (nickname, birthday, notes, stored messages) and stop learning about you. `/learnme` turns it back on. |
 | Admin: reply to someone with `/nick X` or `/birthday DD-MM` | Set it for that person. Only group admins can do this. |
 
 The bot sees all group messages (privacy mode is off) but only *answers* the ones above.
 
-**Chat memory and privacy:** to understand context, the bot stores the **last 40 text messages per
+**Chat memory and privacy:** to understand context, the bot stores the **last 150 text messages per
 chat/topic** (name, text, who replied to whom) in Cloudflare D1. Older messages are deleted
 automatically on every new message. DMs aren't stored. Let the group know the bot keeps this
 short memory. To wipe it:
 `npx.cmd wrangler d1 execute witty-bot-db --remote --command "DELETE FROM messages"`
 
+**Names:** the bot also stores each member's Telegram name and @username per group, to know who is who.
+
 **Nicknames and birthdays:** only what members choose to set. Birthdays are stored as day and month only.
 Anyone can delete their own details with `/forgetme`.
+
+**Old chat:** Telegram doesn't give bots old messages, but you can teach them from an export: Telegram Desktop, open the group,
+⋮, Export chat history, format JSON, no media. Then `node tools/import-chat.mjs "path\to\result.json"` shows what it would learn, and
+`node tools/import-chat.mjs --save` saves it. A chat over 60,000 messages is sampled: the newest half, plus the liveliest stretches of every period. The old messages go through your AI provider in parts; only the notes are stored.
+People who used `/forgetme` are left out. Tell the group before you do this.
+
+**Learning:** after every 40 new messages the bot sends the new chat to its AI provider once and rewrites a short set of notes
+(how the group talks, running jokes, light facts about members, its own opinions). The notes shape its replies.
+It is told never to note health, money, religion, politics, relationships or contact details, and a code filter drops
+notes with those words, links, emails or long numbers. A word filter can miss things, so `/vibe` shows every note to everyone. Tell the group about it.
 
 ---
 
@@ -126,6 +150,13 @@ witty-bot/
 │   ├── commands.js   # /nick /birthday /birthdays /forgetme
 │   ├── greetings.js  # Midnight birthday wishes + new-member welcomes
 │   ├── telegram.js   # Telegram API helper + the "/" command menu
+│   ├── festivals.js  # ✏️ Festival dates + wishes (moon-based dates listed to 2028: add new years)
+│   ├── reminders.js  # /remind: understands times in English and Telugu, sends when due
+│   ├── catchup.js    # /catchup summaries
+│   ├── identity.js   # ✏️ Who the bot is: character, likes, daily mood
+│   ├── learn.js      # Learns the group's style, jokes and people
+│   ├── import.js     # Learns from an exported old chat (used by tools/import-chat.mjs)
+│   ├── time.js       # Time zone helpers
 │   ├── events.js     # Timing record of every reply (for the dashboard)
 │   ├── health.js     # /api/health checks and statistics
 │   ├── dashboard.js  # HUNT's BOTS dashboard page (Material Design 3)
@@ -136,7 +167,9 @@ witty-bot/
 │   ├── 0001_chat_memory.sql  # D1 table for chat memory
 │   ├── 0002_members.sql      # D1 table for nicknames + birthdays
 │   ├── 0003_bot_events.sql   # D1 table for reply timings (dashboard)
-│   └── 0004_settings.sql     # D1 key/value table (alert state)
+│   ├── 0004_settings.sql     # D1 key/value table (alert state)
+│   ├── 0008_festivals.sql    # Which wishes were sent
+│   └── 0009_reminders_notes.sql  # Reminders + learned notes
 ├── docs/
 │   └── DASHBOARD.md  # HUNT's BOTS dashboard guide
 ├── test/
@@ -235,6 +268,8 @@ the webhook is answered, so every AI call has a 9 s limit (`LLM_TIMEOUT_MS`) and
 |---|---|
 | Teach it new jokes or memes | Add to `EXAMPLES` / `MEME_BANK` in `src/examples.js`, then deploy (see step 6) |
 | Change the rules | Edit `src/persona.js`, then deploy (see step 6) |
+| Change who the bot is | Edit `src/identity.js` (name: `BOT_NAME` var), then deploy |
+| Add festival dates for 2029+ | Add them to `INDIAN` in `src/festivals.js`, then deploy |
 | Wipe chat memory | `npx.cmd wrangler d1 execute witty-bot-db --remote --command "DELETE FROM messages"` |
 | Add or replace the Gemini key | Create a key at https://aistudio.google.com, then `npx.cmd wrangler secret put GEMINI_API_KEY` |
 | Change the AI model | List models at https://console.groq.com/docs/models, set `GEMINI_MODEL` / `GROQ_MODEL` in `wrangler.toml`, deploy |
@@ -288,3 +323,4 @@ requests per day, far more than one group chat needs.
 | 2026-12-14 | **Latency fix + health dashboard:** Gemini Flash (free tier) took 60–110 s, past Cloudflare's ~30 s background limit, so replies were silently dropped. Now Flash-Lite first (~1 s), 9 s timeout per AI call with fallback to Groq, context reads/typing/saving run in parallel. New `/dashboard` with reply timings, failures and bot checks. |
 | 2026-12-15 | **AI quota + uptime:** live per-model quota widget (RPM/RPD/TPM/TPD, Groq limits read from its headers, Gemini limit learned from 429s), every health check stored with an uptime timeline and outage history (alerts used to leave no trace on the dashboard), Telegram checks retried once before declaring an outage, Workers Logs enabled. |
 | 2026-12-14 | **HUNT's BOTS dashboard v2:** Material Design 3 redesign, 7-day availability, volume trend, engagement heatmap, community insights, incident log, CSV export, light/dark + live controls, Telegram alerts on health change. Full guide in `docs/DASHBOARD.md`. |
+| 2026-12-24 | **Christmas upgrade:** festival and holiday wishes, reminders, catch-up summaries, polls, the bot's own identity and daily mood, and learning from the group with `/vibe`, `/unlearn` and `/forgetme` controls. |

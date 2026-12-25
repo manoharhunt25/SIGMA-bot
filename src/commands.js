@@ -1,10 +1,35 @@
 // /nick, /birthday, /birthdays, /forgetme, /meme, /unmeme, /memes. Members set their own details; a group admin can
 // set them for someone else by replying to that person's message with the command.
 import { MEMBERS, parseBirthday, formatBirthday, upcoming } from "./members.js";
+import { upcomingFestivals, festivalDate } from "./festivals.js";
+import { PEOPLE } from "./people.js";
 import { tg } from "./telegram.js";
+import { REMINDERS, REMIND, MAX_PENDING, parseWhen, parseZone, showTime } from "./reminders.js";
+import { catchUp, CATCHUP } from "./catchup.js";
+import { NOTES } from "./learn.js";
+import { CENTRAL } from "./time.js";
 import { parseLine, tagMemes, addMemes, countToday, findMeme, removeMeme, listMemes, builtInCount, DAILY_LIMIT } from "./meme-store.js";
 
-const KNOWN = new Set(["nick", "birthday", "birthdays", "forgetme", "meme", "unmeme", "memes"]);
+const KNOWN = new Set(["nick", "birthday", "birthdays", "festivals", "forgetme", "meme", "unmeme", "memes", "remind", "reminders", "unremind", "timezone", "catchup", "poll", "vibe", "unlearn", "learnme"]);
+const IN_DM = new Set(["remind", "reminders", "unremind", "timezone"]);
+
+// "@bot remind me at 8pm to call" and "@bot em miss ayya?" work without a slash.
+export function naturalCommand(text) {
+  if (REMIND.test(text)) return { cmd: "remind", arg: text };
+  if (text.length < 70 && CATCHUP.test(text)) return { cmd: "catchup", arg: "" };
+  return null;
+}
+
+// "Dinner? biryani, pizza" or "Dinner | biryani | pizza" -> { question, options }
+export function parsePoll(s) {
+  const text = String(s || "").replace(/\s+/g, " ").trim();
+  const q = text.indexOf("?");
+  const [question, rest] = text.includes("|")
+    ? [text.split("|")[0], text.split("|").slice(1)]
+    : q > 0 ? [text.slice(0, q + 1), text.slice(q + 1).split(",")] : [text, []];
+  const options = rest.map((x) => x.trim().slice(0, 100)).filter((x, i, a) => x && a.indexOf(x) === i).slice(0, 10);
+  return question.trim() && options.length >= 2 ? { question: question.trim().slice(0, 300), options } : null;
+}
 
 // Returns the command name if this message is one of our commands, else null.
 export function parseCommand(msg, botName) {
@@ -24,7 +49,7 @@ export async function handleCommand(msg, env, { cmd, arg }, displayName) {
       reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
     });
 
-  if (msg.chat.type === "private") return reply("Ee commands group lo use cheyyi bro 🙂 Nicknames and birthdays are saved per group.");
+  if (msg.chat.type === "private" && !IN_DM.has(cmd)) return reply("Ee commands group lo use cheyyi bro 🙂 Nicknames and birthdays are saved per group.");
   if (!env.DB) return reply("Memory isn't set up yet, so I can't save that 😅");
 
   const chatId = msg.chat.id;
@@ -59,15 +84,94 @@ export async function handleCommand(msg, env, { cmd, arg }, displayName) {
     return reply(forOther ? `Noted 🎂 ${target.name}'s birthday: ${when}` : `Noted 🎂 ${when} - aa roju midnight ki wishes ready! 🎉`);
   }
 
-  if (cmd === "forgetme") {
-    const gone = await MEMBERS.forget(env.DB, chatId, me.id);
-    return reply(gone ? "Deleted ✅ Nee nickname, birthday anni marchipoyanu." : "Nothing saved for you here anyway 🙂");
-  }
-
   const isAdmin = async () => {
     const st = (await tg(env, "getChatMember", { chat_id: chatId, user_id: msg.from.id }))?.result?.status;
     return st === "creator" || st === "administrator";
   };
+  const threadId = msg.is_topic_message ? msg.message_thread_id : null;
+
+  if (cmd === "remind") {
+    const tz = (await PEOPLE.zoneOf(env.DB, chatId, me.id)) || env.DEFAULT_TZ || CENTRAL;
+    const when = parseWhen(arg, tz);
+    if (!when) return reply("Eppudu? Time kuda cheppu ⏰\nExamples: /remind 8pm call home · /remind in 20 min check the oven · /remind tomorrow 9am IST book tickets");
+    const text = when.text || (msg.reply_to_message?.text || "").slice(0, 300);
+    if (!text) return reply("Time ok, kani em gurthu cheyyali? 😄 Example: /remind 8pm call home");
+    const ok = await REMINDERS.add(env.DB, { chatId, threadId, userId: me.id, userName: me.name, text, at: when.at });
+    return reply(ok ? `Done ✅ "${text}"\n⏰ ${showTime(when.at)}\nWrong time? /timezone IST (or CST), or cancel with /reminders` : `Already ${MAX_PENDING} reminders waiting ra 😅 Cancel one first: /reminders`);
+  }
+
+  if (cmd === "reminders") {
+    const list = await REMINDERS.list(env.DB, chatId);
+    if (!list.length) return reply("No reminders waiting. Add one: /remind 8pm call home ⏰");
+    return reply(`⏰ Waiting:\n${list.map((r, i) => `${i + 1}. ${r.text.slice(0, 80)} (${r.user_name})\n    ${showTime(r.at)}`).join("\n")}\n\nCancel: /unremind 1`);
+  }
+
+  if (cmd === "unremind") {
+    const r = (await REMINDERS.list(env.DB, chatId))[Number(arg) - 1];
+    if (!r) return reply("Which one? See the numbers with /reminders, then /unremind 1");
+    if (r.user_id !== me.id && !(await isAdmin())) return reply("Only the person who set it, or a group admin, can cancel it 🙂");
+    await REMINDERS.remove(env.DB, r.id);
+    return reply(`Cancelled 🗑️ "${r.text.slice(0, 80)}"`);
+  }
+
+  if (cmd === "timezone") {
+    const tz = parseZone(arg);
+    if (!tz) return reply("Usage: /timezone IST (or CST, EST, PST). Used for your reminders.");
+    await PEOPLE.setZone(env.DB, chatId, me, tz);
+    return reply(`Set ✅ Your reminders now use ${tz.replace(/_/g, " ")} time.`);
+  }
+
+  if (cmd === "catchup") return reply(await catchUp(env, chatId, threadId, me.name));
+
+  if (cmd === "poll") {
+    const p = parsePoll(arg);
+    if (!p) return reply("Usage: /poll Friday dinner? Biryani, Pizza, Mandi 📊");
+    return tg(env, "sendPoll", {
+      chat_id: chatId,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+      question: p.question,
+      options: p.options.map((text) => ({ text })),
+      is_anonymous: false,
+    });
+  }
+
+  // What the bot has learned: open to everyone, so nothing is kept in secret.
+  if (cmd === "vibe") {
+    const [notes, people] = await Promise.all([NOTES.list(env.DB, chatId), PEOPLE.list(env.DB, chatId)]);
+    if (!notes.length) return reply("Still learning about you all 👀 Keep chatting, check again later.");
+    const names = new Map(people.map((p) => [p.user_id, p.display_name]));
+    const part = (title, kind) => {
+      const l = notes.filter((n) => n.kind === kind).map((n) => `• ${n.user_id ? `${names.get(n.user_id) || "someone"}: ` : ""}${n.text}`);
+      return l.length ? `${title}\n${l.join("\n")}\n\n` : "";
+    };
+    return reply(`${part("🗣️ How you all talk", "style")}${part("😂 Running jokes", "joke")}${part("👥 People", "person")}${part("🤖 Me", "self")}Something wrong? /unlearn <a few words of it> · /forgetme stops me learning about you`.slice(0, 4000));
+  }
+
+  if (cmd === "unlearn") {
+    if (arg.length < 3) return reply("Usage: /unlearn <a few words of the note>. See the notes with /vibe");
+    const hits = (await NOTES.list(env.DB, chatId)).filter((n) => n.text.toLowerCase().includes(arg.toLowerCase()));
+    if (!hits.length) return reply("No note with those words 🤔 See them all with /vibe");
+    // Anyone can delete notes about themselves; the rest needs an admin.
+    if (!hits.every((n) => n.user_id === me.id) && !(await isAdmin())) return reply("Only a group admin can delete notes that aren't about you 🙂");
+    await NOTES.remove(env.DB, hits.map((n) => n.id));
+    return reply(`Forgotten 🗑️ (${hits.length} note${hits.length > 1 ? "s" : ""})`);
+  }
+
+  if (cmd === "learnme") {
+    await PEOPLE.learnAgain(env.DB, chatId, me.id);
+    return reply("Okay, I can remember fun things about you again 😎");
+  }
+
+  if (cmd === "festivals") {
+    return reply(`🗓️ Next festivals I'll wish for:\n${upcomingFestivals(Date.now(), 8).map((f) => `${f.emoji} ${festivalDate(f)} - ${f.name}`).join("\n")}`);
+  }
+
+  if (cmd === "forgetme") {
+    const nick = (await MEMBERS.list(env.DB, chatId)).find((m) => m.user_id === me.id)?.nickname;
+    const gone = await MEMBERS.forget(env.DB, chatId, me.id);
+    await Promise.all([PEOPLE.forget(env.DB, chatId, me), NOTES.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick])]);
+    return reply(`Deleted ✅ ${gone ? "Nee nickname, birthday, notes, messages anni marchipoyanu." : "Nee messages, notes anni marchipoyanu."} I won't learn about you anymore (/learnme to undo).`);
+  }
 
   // /meme <line> [- when to use it], or reply to a funny message with just /meme.
   if (cmd === "meme") {

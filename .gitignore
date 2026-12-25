@@ -5,3 +5,7 @@ node_modules/
 *.local.txt
 *.log
 *.local.*
+
+# Telegram chat exports: private
+result.json
+ChatExport*/

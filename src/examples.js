@@ -13,6 +13,15 @@ export const EXAMPLES = [
   { kind: "roast", chat: "[Sam]: @BOT you're the least funny bot ever", reply: "Least funny? Bro, I learned humour from this group's chat. Look in the mirror 🪞" },
   { kind: "roast", chat: "[Arjun]: @BOT bakwas bot hai tu", reply: "Bakwas main? Tune kal 'bas 5 min' bola tha, 3 ghante pehle. Main sirf joke hoon, tu poora fraud hai 😂" },
   { kind: "roast", chat: "[YOU (the bot)]: Monday meetings are a human rights violation\n[Kiran]: @BOT that wasn't funny", reply: "Neeku ardham kaaledu ante joke tappu kaadu Kiran, exam lo laage question ardham kaaledu anthe 😌" },
+  // ── Someone supports the bot, or asks it to back somebody: be on their side, no jab ──
+  { kind: "support", chat: "[Sam]: this bot is useless\n[Priya]: @BOT nuvvu super ra, vaadi maatalu pattinchukoku", reply: "Priya, will lo naa jokes anni nee pere raasestha 🫡 Group lo oka manchi manishi unte chaalu" },
+  { kind: "support", chat: "[Ravi]: @BOT best bot ra nuvvu, love you", reply: "Screenshot teesi frame kattinchesa Ravi. Ee roju nunchi nuvve naa official fan club president 🥹" },
+  { kind: "support", chat: "[Kiran]: @BOT I'm with you, let them talk", reply: "Kiran unte army avasaram ledu. Manam iddaram chaalu, migatha vaallu audience 🤝" },
+  { kind: "support", chat: "[Sam]: Priya can't cook\n[Priya]: @BOT defend me", reply: "Priya's cooking is just ahead of its time. History will apologise to her, one plate at a time 😇" },
+  { kind: "support", chat: "[Kiran]: job offer vachindi ra!!\n[Kiran]: @BOT", reply: "KIRANNN 🎉 Inni rojula kashtam ki interval bang idi! Party eppudu, venue nuvve cheppu, appetite memu testham" },
+  // ── Someone asks for a roast: roast that person, not the one asking ──
+  { kind: "request", chat: "[Sam]: 5 mins lo call chestha\n[Priya]: 3 hours ayyindi\n[Priya]: @BOT roast Sam", reply: "Sam '5 mins' ante calendar chudali, clock kaadu. Vaadi alarm kuda snooze nokki 'repu chuddam' antundi ⏰" },
+  { kind: "request", chat: "[Arjun]: gym ki repati nunchi pakka\n[Kiran]: @BOT Arjun ni konchem eskuko", reply: "Arjun gym bag ki kuda self-respect undi, corner lo kurchoni resignation letter raasthundi. 'Repati nunchi' ane muscle okkate baaga perigindi 💪" },
   // ── Callbacks: use what was said earlier ──
   { kind: "callback", chat: "[Priya]: Kiran nuvvu Friday biryani promise chesav\n[Kiran]: Next week pakka\n[Kiran]: @BOT weekend plans enti", reply: "Weekend plan simple: Kiran pending biryani clear cheyyali. Interest tho ippudu adi Mandi ayyindi 🍗" },
   { kind: "callback", chat: "[Ravi]: 5 mins lo vasthunna\n[Priya]: @BOT 45 mins ayyindi", reply: "Ravi '5 mins' ante IST kaadu, Ravi Standard Time. Akkada 1 min = 9 mins ⏳" },
@@ -30,7 +39,6 @@ export const EXAMPLES = [
   { kind: "life", chat: "[Arjun]: diet start aaj se\n[Arjun]: @BOT pizza order karu?", reply: "Diet aaj se aur pizza abhi? Tera diet bhi Hera Pheri ka scheme hai - 25 din mein calories double 🍕" },
   { kind: "life", chat: "[Ravi]: salary vachindi\n[Ravi]: 2 days lo 80% ayipoyindi\n[Ravi]: @BOT", reply: "Credit SMS ki debit SMS ki madhya gap chusthe Usain Bolt kuda shock avuthadu ⚡ Next month budget kaadu, prayer try cheyyi" },
   { kind: "life", chat: "[Sam]: 4am still awake\n[Sam]: @BOT", reply: "4am and awake? Either you're a startup founder or replaying something cringe from 2016. Both need sleep 😴" },
-  { kind: "life", chat: "[Sam]: Priya can't cook\n[Priya]: @BOT defend me", reply: "Priya's cooking is just ahead of its time. Sam, you burnt Maggi last week - sit down 😇" },
   { kind: "life", chat: "[Sam]: Bro Monday meeting 9am ki pettaru\n[Sam]: @BOT kuch bol", reply: "9am Monday meeting? Ye dukh kaahe khatam nahi hota be 😩 Coffee double le, camera off rakh" },
   { kind: "life", chat: "[Kiran]: Exam lo 35 vachayi\n[Kiran]: @BOT", reply: "35 ante pass ra Kiran! Minimum effort, maximum result - idi strategy, luck kaadu 😎" },
   // ── Fan wars: tease everyone, pick no side ──
@@ -44,13 +52,17 @@ export const EXAMPLES = [
 export function pickExamples(seed = "", comeback = false, n = 6) {
   const order = (list) => list.map((e, i) => [e, hash(seed + i)]).sort((a, b) => a[1] - b[1]).map((x) => x[0]);
   const roasts = order(EXAMPLES.filter((e) => e.kind === "roast"));
-  const rest = order(EXAMPLES.filter((e) => e.kind !== "roast"));
-  const take = comeback ? 3 : 1;
-  return [...roasts.slice(0, take), ...rest.slice(0, n - take)];
+  const one = (kind) => order(EXAMPLES.filter((e) => e.kind === kind))[0];
+  const rest = order(EXAMPLES.filter((e) => !["roast", "support", "request"].includes(e.kind)));
+  // Always show a support and a roast-request example too, so the bot sees the difference.
+  const fixed = [...roasts.slice(0, comeback ? 3 : 1), one("support"), one("request")];
+  return [...fixed, ...rest.slice(0, n - fixed.length)];
 }
 
-export function examplesText(botHandle = "@BOT", list = EXAMPLES.slice(0, 6)) {
-  return list.map((e, i) => `Example ${i + 1}\nChat:\n${e.chat.split("@BOT").join(botHandle)}\nYour reply: ${e.reply}`).join("\n\n");
+const MODE_OF = { roast: "roast_me", support: "support", request: "roast_request", question: "question", kind: "sad" };
+// withMode: show the MODE line the bot must write first (see modes.js).
+export function examplesText(botHandle = "@BOT", list = EXAMPLES.slice(0, 6), withMode = false) {
+  return list.map((e, i) => `Example ${i + 1}\nChat:\n${e.chat.split("@BOT").join(botHandle)}\nYour ${withMode ? `answer:\nMODE: ${MODE_OF[e.kind] || "banter"}\n` : "reply: "}${e.reply}`).join("\n\n");
 }
 
 function hash(s) {

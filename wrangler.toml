@@ -2,14 +2,15 @@ name = "witty-bot"
 main = "src/index.js"
 compatibility_date = "2025-01-01"
 
-# Crons: birthday wishes every day at 18:30 UTC = 00:00 IST; health alert check every 10 minutes.
+# Crons: birthday wishes every day at 18:30 UTC = 00:00 IST; every 10 minutes health alerts, festival wishes
+# and learning from new chat; every minute reminders.
 # Smart Placement: runs the Worker near what it talks to most (the D1 database, the AI APIs),
 # so each database read doesn't cross an ocean. Free.
 [placement]
 mode = "smart"
 
 [triggers]
-crons = ["30 18 * * *", "*/10 * * * *"]
+crons = ["30 18 * * *", "*/10 * * * *", "* * * * *"]
 
 [vars]
 # Your bot's username WITHOUT the @. Placeholder: set the real one locally or deploy with
@@ -28,7 +29,7 @@ GROQ_MODEL = "openai/gpt-oss-120b"
 # Secrets (set with `npx wrangler secret put <NAME>`, never written here):
 #   TELEGRAM_BOT_TOKEN, GROQ_API_KEY, GEMINI_API_KEY (optional), WEBHOOK_SECRET
 
-# Chat memory (free Cloudflare D1 database). Keeps only the last ~40 messages per chat/topic.
+# Chat memory (free Cloudflare D1 database). Keeps only the last ~150 messages per chat/topic.
 [[d1_databases]]
 binding = "DB"
 database_name = "witty-bot-db"

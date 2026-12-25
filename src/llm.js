@@ -51,7 +51,7 @@ export async function callProvider(name, env, messages, model = PROVIDERS[name].
     const res = await fetch(p.url, {
       method: "POST",
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
-      body: JSON.stringify({ model: modelId, messages, temperature: 0.9, max_tokens: 800, ...p.extra(modelId), ...(effort ? { reasoning_effort: effort } : {}) }),
+      body: JSON.stringify({ model: modelId, messages, temperature: 0.9, max_tokens: env.LLM_MAX_TOKENS || 800, ...p.extra(modelId), ...(effort ? { reasoning_effort: effort } : {}) }),
       signal: AbortSignal.timeout(Number(env.LLM_TIMEOUT_MS) || timeoutMs),
     });
     const rate = readRateHeaders(res.headers);
