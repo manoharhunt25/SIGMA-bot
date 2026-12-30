@@ -102,11 +102,13 @@ export async function cloudflareReport(db, now = Date.now()) {
     since: first.results?.[0]?.day || null,
     resetAt: Date.parse(utcDay(now + DAY)),
     messages: {
+      // Everything it has read: live messages plus the old chat. The old-chat passes all read the same export,
+      // so the widest one counts (adding them would count the same messages two or three times).
+      total: (t.messages || 0) + Math.max(t.imported || 0, setting("old_count") || 0, setting("deep_read") || 0),
       today: today.messages || 0,
       live: t.messages || 0,
       before: t.before || 0, // part of live: estimated from before counting started
       imported: t.imported || 0,
-      total: (t.messages || 0) + (t.imported || 0),
       replies: t.replies || 0,
       searchable: setting("old_count"), // old messages the bot can look up
       deepRead: setting("deep_read"), // old messages read for its personality (tools/deep-read.mjs)

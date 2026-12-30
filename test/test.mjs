@@ -877,7 +877,7 @@ env.ALERT_CHAT_ID = savedAlert;
 
   const r = await cloudflareReport(env.DB);
   assert.equal(r.status, "good");
-  assert.equal(r.messages.total, r.messages.live + r.messages.imported);
+  assert.equal(r.messages.total, r.messages.live + Math.max(r.messages.imported, r.messages.searchable || 0, r.messages.deepRead || 0));
   assert.equal(r.messages.daily.length, 14);
   assert.equal(r.messages.daily.at(-1).n, r.messages.today);
   assert.ok(r.resetAt > Date.now() && r.resetAt - Date.now() <= 24 * 3600 * 1000);

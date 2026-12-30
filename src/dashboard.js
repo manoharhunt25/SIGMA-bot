@@ -362,8 +362,9 @@ function limitsCard(){
 function msgCard(){
  const m=usage&&usage.cloudflare&&usage.cloudflare.messages,sub="Text messages the bot has read from the Telegram group.";
  if(!m)return panel("forum","Messages processed",sub,'<div class="empty">'+icon("hourglass_empty")+'Waiting for the first count.</div>');
- return panel("forum","Messages processed",sub,'<div class="split"><div><dl class="figs">'+fig("All time",full(m.total))+fig("Today (UTC)",full(m.today))+fig("Live from the chat",full(m.live))+fig("Old chat import",full(m.imported))+fig("AI replies sent",full(m.replies))+(m.searchable?fig("Searchable memory",full(m.searchable)):'')+(m.deepRead?fig("Read for personality",full(m.deepRead)):'')+'</dl>'+
+ return panel("forum","Messages processed",sub,'<div class="split"><div><dl class="figs">'+fig("All time",full(m.total))+fig("Today (UTC)",full(m.today))+fig("Live from the chat",full(m.live))+fig("AI replies sent",full(m.replies))+(m.deepRead?fig("Read for personality",full(m.deepRead)):'')+(m.searchable?fig("Searchable old messages",full(m.searchable)):'')+fig("First learning sample",full(m.imported))+'</dl>'+
   '<div class="notes">'+
+  ((m.deepRead||m.searchable)?'<div>'+icon("info")+'The three old-chat counts read the same history in different ways: once for personality, once to search for past events, and a first sample. All time counts each old message once.</div>':'')+
   (m.before?'<div>'+icon("info")+'Counted live since '+esc(usage.cloudflare.since||"today")+'. The '+full(m.before)+' live messages before that are an estimate.</div>':'')+'</div></div>'+
   '<div class="chart" id="msgd"></div></div>');
 }
