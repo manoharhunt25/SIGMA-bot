@@ -6,6 +6,7 @@ import { recordCalls } from "./usage.js";
 import { MEMBERS } from "./members.js";
 import { PEOPLE, roster } from "./people.js";
 import { NOTES, cleanNotes, learnPrompt, safeNotes, cleanText, DEEP } from "./learn.js";
+import { hasSpice } from "./persona.js";
 
 export const MAX_PART = 600;
 export const MAX_DEEP_PART = 3000; // deep read: big stretches, one AI call each (Gemini takes long prompts)
@@ -177,7 +178,8 @@ async function deepRead(env, body, { chatId, who, authors, met, outIds, outNames
   }
 
   // save-deep: replaces the previous deep-read notes; everything else stays.
-  const notes = safeNotes(Array.isArray(body.notes) ? body.notes : [], outNames, 200).filter((n) => DEEP.includes(n.kind) && (n.kind !== "trait" || nameOf.has(n.userId)));
+  const notes = safeNotes(Array.isArray(body.notes) ? body.notes : [], outNames, 200).filter((n) => DEEP.includes(n.kind) && (n.kind !== "trait" || nameOf.has(n.userId)))
+    .filter((n) => !hasSpice([n.text])); // these notes go into every prompt: the group's swear words stay out (the bot swears only when allowed)
   if (!notes.length) return Response.json({ error: "no notes to save" }, { status: 400 });
   const now = Date.now();
   const newPeople = [...new Set(notes.map((n) => n.userId))].filter((pid) => pid && authors.has(pid) && !met.has(pid));
