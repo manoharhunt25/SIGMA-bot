@@ -1,6 +1,7 @@
 // Time zone helpers (no libraries).
 export const IST = "Asia/Kolkata";
 export const CENTRAL = "America/Chicago";
+export const SYDNEY = "Australia/Sydney";
 
 // The wall-clock date and time in a zone. Formatters are slow to make, so each zone's is kept.
 const formatters = new Map();

@@ -28,6 +28,7 @@ export const COMMANDS = [
   { command: "memes", description: "Meme bank size and latest additions" },
   { command: "unmeme", description: "Remove a meme you added: /unmeme <line>" },
   { command: "forgetme", description: "Delete everything saved about you" },
-  { command: "timezone", description: "Your time zone for reminders: /timezone IST" },
+  { command: "timezone", description: "Your time zone for reminders: /timezone IST or AEDT" },
   { command: "unlearn", description: "Delete a wrong note: /unlearn <words>" },
+  { command: "chime", description: "Join busy chats on my own: /chime on or /chime off" },
 ];

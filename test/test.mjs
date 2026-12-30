@@ -585,6 +585,18 @@ env.ALERT_CHAT_ID = savedAlert;
   for (const [s, at, text] of cases) assert.deepEqual(w(s), [at, text], s);
   assert.equal(w("buy 3 shirts"), null, "no time in it");
   assert.equal(w("25pm x"), null);
+  // AEDT: Sydney is 05:00 on Sat 26 Dec at this "now" (UTC+11 in summer).
+  assert.deepEqual(w("8pm AEDT call"), ["2026-12-26T09:00", "call"]);
+  assert.deepEqual(w("tomorrow 9am sydney standup"), ["2026-12-26T22:00", "standup"]);
+  assert.deepEqual(w("7am gym", "Australia/Sydney"), ["2026-12-25T20:00", "gym"]);
+  assert.deepEqual(w("on 1 jul 9am aest winter"), ["2027-06-30T23:00", "winter"], "AEST in winter is UTC+10");
+  assert.equal(parseZone("AEDT"), "Australia/Sydney");
+  assert.equal(parseZone("aest"), "Australia/Sydney");
+  const { showTime, zoneLabel } = await import("../src/reminders.js");
+  assert.equal(zoneLabel("Australia/Sydney", now), "AEDT");
+  assert.equal(zoneLabel("Australia/Sydney", Date.parse("2027-07-01T00:00:00Z")), "AEST");
+  assert.match(showTime(now, ["Australia/Sydney"]), /Central \/ .* IST \/ Sat, Dec 26, 5:00 AM AEDT$/);
+  assert.doesNotMatch(showTime(now), /AEDT/);
   assert.equal(parseZone("ist"), "Asia/Kolkata");
   assert.equal(parseZone("nonsense"), null);
   assert.ok(REMIND.test("remind me at 8pm") && REMIND.test("10 min lo gurthu cheyyi"));
@@ -924,5 +936,114 @@ env.ALERT_CHAT_ID = savedAlert;
   assert.ok(!left.includes("5001:") && !left.includes("Arjun") && left.includes("helmet"), "really deleted, others kept");
   assert.equal(env.DB.q("SELECT * FROM settings WHERE key LIKE 'old_purge:%:5001'").length, 0, "clean-up finishes");
   console.log("old chat memory ok");
+}
+// 32. Chiming in on a busy chat without being tagged.
+{
+  const chat8 = { id: -800, type: "supergroup" };
+  const sends = () => calls.filter((c) => c.url.endsWith("sendMessage"));
+  const say = (text, n) => send(mk(text, { chat: chat8, from: { id: 80 + (n % 3), first_name: ["Kabir", "Rohan", "Teja"][n % 3] } }));
+  globalThis.AI_TEXT = "MODE: banter\nBiryani debate lo kuda Hyderabad gelustundi, idi rule 😌";
+  for (let i = 0; i < 15; i++) {
+    await say(`biryani or pizza round ${i}`, i);
+    assert.equal(sends().length, 0, "15 messages in 10 minutes is not enough");
+  }
+  await say("final answer: biryani", 15);
+  const chimed = sends();
+  assert.equal(chimed.length, 1, "the 16th message makes it chime in");
+  assert.equal(chimed[0].body.reply_parameters, undefined, "a plain message, not a reply to anyone");
+  assert.match(prompt()[1].content, /NOBODY TAGGED YOU[\s\S]*16 messages/);
+  assert.doesNotMatch(prompt()[1].content, /NOW REPLY TO/);
+  assert.match(env.DB.q("SELECT text FROM messages WHERE chat_id = -800 AND is_bot = 1")[0].text, /Hyderabad/);
+  assert.equal(env.DB.q("SELECT asked FROM bot_replies WHERE chat_id = -800")[0].asked, "(chimed in on its own)", "scored like any reply");
+
+  for (let i = 16; i < 40; i++) await say(`still going ${i}`, i);
+  assert.equal(env.DB.q("SELECT COUNT(*) AS n FROM messages WHERE chat_id = -800 AND is_bot = 1")[0].n, 1, "then quiet for 10 minutes");
+
+  // 10 minutes later the chat is still busy: it may chime in again, unless the AI says SKIP.
+  env.DB.raw("UPDATE settings SET value = '0' WHERE key = 'chime:-800:0'");
+  globalThis.AI_TEXT = "MODE: sad\nSKIP";
+  await say("one more", 41);
+  assert.equal(sends().length, 0, "SKIP sends nothing");
+  assert.match(env.DB.events()[0].note, /stay quiet/);
+
+  // /chime off stops it; /chime on brings it back.
+  env.DB.raw("UPDATE settings SET value = '0' WHERE key = 'chime:-800:0'");
+  globalThis.AI_TEXT = "MODE: banter\nChime again";
+  await send(cmd("/chime off", { chat: chat8 }));
+  assert.match(calls.at(-1).body.text, /Chime-in OFF/);
+  await say("busy busy", 42);
+  assert.equal(sends().length, 0, "off");
+  await send(cmd("/chime", { chat: chat8 }));
+  assert.match(calls.at(-1).body.text, /Chime-in is OFF/);
+  await send(cmd("/chime on", { chat: chat8 }));
+  await say("busy again", 43);
+  assert.equal(sends().length, 1, "on again");
+  globalThis.AI_TEXT = undefined;
+  console.log("chime-in ok");
+}
+// 33. Naruto, Fairy Tail and Tollywood references get explained to the AI, only when named.
+{
+  const ask = async (text) => { await send(mention("@funny_bot " + text)); return prompt()[1].content; };
+  assert.match(await ask("Itachi did nothing wrong, change my mind"), /REFERENCES IN THIS CHAT[\s\S]*Itachi Uchiha/);
+  assert.match(await ask("nuvvu Erza laaga bayapedthunnav"), /Erza Scarlet/);
+  assert.match(await ask("Jai Balayya, train aapesadu"), /Balayya \(Balakrishna\)/);
+  await send(mention("@funny_bot back pain, happy, puri, gray shirt", { chat: { id: -900, type: "supergroup" } }));
+  assert.doesNotMatch(prompt()[1].content, /REFERENCES IN THIS CHAT/, "everyday words are not references");
+  const { MEMES } = await import("../src/memes.js");
+  assert.ok(MEMES.some((m) => m[1] === "Fairy Tail") && MEMES.filter((m) => m[1] === "Naruto").length >= 20);
+  console.log("references ok");
+}
+// 34. Deep read: the whole old chat -> the group's own words, legends and how each person talks.
+{
+  const call = async (body) => { const r = await worker.fetch(new Request("https://w.example/api/import", { method: "POST", headers: { authorization: "Bearer dash" }, body: JSON.stringify(body) }), env, { waitUntil() {} }); return { status: r.status, ...(await r.json()) }; };
+  const base = { chat: 400, people: [{ id: 6, name: "Kiri" }, { id: 7, name: "Old Friend" }, { id: 5, name: "Arjun" }] };
+  env.GEMINI_API_KEY = "TEST";
+  globalThis.AI_TEXT = JSON.stringify({ lingo: ["'scene ledu' = nothing is happening, said about boring plans"], lore: ["Old Friend joked the goa trip is planned every year and never happens"], traits: [{ who: "Kiran", note: "Answers everything with a movie dialogue" }, { who: "Kiran", note: "second trait in one stretch is dropped" }, { who: "Arjun", note: "opted out, never noted" }] });
+  calls = [];
+  const d = await call({ ...base, mode: "deep", period: "2019", messages: [{ id: 6, text: "scene ledu ra" }, { id: 5, text: "arjun private line" }, { id: 7, text: "goa plan again 😂x4" }] });
+  assert.equal(d.read, 2);
+  assert.deepEqual(d.notes.map((n) => n.kind), ["lingo", "lore", "trait"]);
+  assert.ok(calls.every((c) => !c.url.includes("groq")), "long prompts go to Gemini only");
+  assert.ok(!JSON.stringify(calls).includes("arjun private line"), "opted-out people are never sent");
+  const m = await call({ ...base, mode: "merge", final: true, total: 3, years: "2017-2026", candidates: d.notes });
+  assert.ok(m.notes.length >= 3 && /STRETCH|ENTIRE chat history/.test(JSON.stringify(calls.at(-1).body)));
+  globalThis.AI_TEXT = "no json";
+  assert.equal((await call({ ...base, mode: "deep", messages: [{ id: 6, text: "x" }] })).retry, true);
+  globalThis.AI_TEXT = undefined;
+  delete env.GEMINI_API_KEY;
+  // Saving replaces only the deep notes; the nightly learning leaves them alone.
+  env.DB.raw("INSERT INTO notes (chat_id, kind, user_id, text, ts) VALUES (-400, 'style', NULL, 'they type fast', 1)");
+  const sv = await call({ ...base, mode: "save-deep", read: 538000, notes: [...m.notes, { kind: "lore", text: "call 9876543210 for party" }] });
+  assert.equal(sv.saved, m.notes.length, "filtered again on save");
+  const kinds = () => env.DB.q("SELECT kind FROM notes WHERE chat_id = -400 ORDER BY kind").map((r) => r.kind);
+  assert.ok(kinds().includes("style") && kinds().includes("lingo") && kinds().includes("trait"));
+  assert.equal(env.DB.q("SELECT value FROM settings WHERE key = 'deep_read'")[0].value, "538000");
+  const { learnChat, notesText, pickLore } = await import("../src/learn.js");
+  globalThis.AI_TEXT = JSON.stringify({ style: ["new style note"], jokes: [], people: [], self: [] });
+  for (let i = 0; i < 3; i++) await send(mk("chatting " + i, { chat: { id: -400, type: "supergroup" }, from: { id: 6, first_name: "Kiran" } }));
+  await learnChat(env, -400, { force: true });
+  globalThis.AI_TEXT = undefined;
+  assert.ok(kinds().includes("lingo") && kinds().includes("lore") && kinds().includes("trait") && !kinds().includes("taught"), "nightly learning keeps deep notes");
+  const notes = env.DB.q("SELECT * FROM notes WHERE chat_id = -400");
+  const t = notesText(notes, [{ id: 6, name: "Kiran" }], [6], "goa plan");
+  assert.match(t, /own words[\s\S]*scene ledu/);
+  assert.match(t, /Legends[\s\S]*goa trip/);
+  assert.match(t, /Kiran: Answers everything with a movie dialogue/);
+  assert.doesNotMatch(notesText(notes, [{ id: 6, name: "Kiran" }], [], ""), /movie dialogue/, "traits only for people in the exchange");
+  const lore = Array.from({ length: 10 }, (_, i) => ({ text: `story number ${i} about ${i === 7 ? "cricket" : "nothing"}` }));
+  assert.ok(pickLore(lore, "cricket match today", 1).some((n) => n.text.includes("cricket")), "matching legends come first");
+  assert.ok(pickLore(lore, "", 1).length === 2 && pickLore(lore, "", 1)[0] !== pickLore(lore, "", 2)[0], "two daily ones otherwise");
+  await send(cmd("/vibe", { chat: { id: -400, type: "supergroup" }, from: { id: 6, first_name: "Kiran" } }));
+  assert.match(calls.at(-1).body.text, /Your own words[\s\S]*Group legends[\s\S]*I know how 1 of you talk/);
+  await send(cmd("/vibe people", { chat: { id: -400, type: "supergroup" }, from: { id: 6, first_name: "Kiran" } }));
+  assert.match(calls.at(-1).body.text, /How each of you talks\n• Kiran: Answers everything/);
+  const { readAll, stretches, chatStats } = await import("../tools/deep-read.mjs");
+  const msg = (u, text, extra = {}) => ({ type: "message", from_id: "user" + u, from: "P" + u, date: "2019-05-01T10:00:00", text, ...extra });
+  const all = readAll({ id: 400, messages: [msg(1, "goa plan"), msg(2, "😂😂"), msg(3, "hahaha"), msg(1, "/cmd"), msg(2, "fwd", { forwarded_from: "x" }), { type: "service" }, msg(2, "next one")] });
+  assert.equal(all.total, 7);
+  assert.deepEqual(all.messages.map((m) => m.text), ["goa plan 😂x2", "next one"], "laughs mark the joke they laughed at");
+  assert.equal(stretches(Array.from({ length: 7001 }, () => ({}))).length, 3);
+  assert.match(chatStats(all.messages).words, /goa 1/);
+  console.log("deep read ok");
 }
 console.log("All tests passed ✅");

@@ -1,6 +1,6 @@
 // Reminders: "/remind 8pm call mom", or "@bot remind us tomorrow 9am to book tickets". No AI needed.
 import { tg, escapeHtml } from "./telegram.js";
-import { IST, CENTRAL, partsIn, zoned } from "./time.js";
+import { IST, CENTRAL, SYDNEY, partsIn, zoned } from "./time.js";
 
 export const MAX_PENDING = 20; // per person per chat
 const MIN = 60 * 1000, HOUR = 60 * MIN, DAY = 24 * HOUR;
@@ -10,6 +10,10 @@ const ZONES = {
   pst: "America/Los_Angeles", pdt: "America/Los_Angeles", pt: "America/Los_Angeles", pacific: "America/Los_Angeles",
   mst: "America/Denver", mdt: "America/Denver", mt: "America/Denver", mountain: "America/Denver",
   gmt: "Europe/London", bst: "Europe/London", uk: "Europe/London", utc: "UTC",
+  // Australia. AEDT (summer) and AEST (winter) are the same zone: daylight saving is handled.
+  aedt: SYDNEY, aest: SYDNEY, aet: SYDNEY, sydney: SYDNEY, melbourne: SYDNEY, canberra: SYDNEY, australia: SYDNEY, aus: SYDNEY,
+  acdt: "Australia/Adelaide", acst: "Australia/Adelaide", adelaide: "Australia/Adelaide",
+  awst: "Australia/Perth", perth: "Australia/Perth", brisbane: "Australia/Brisbane",
 };
 export function parseZone(s) {
   const k = String(s || "").trim().toLowerCase();
@@ -83,7 +87,8 @@ export function parseWhen(input, tz = CENTRAL, now = Date.now()) {
   } else if (t <= now && !hasDay) t = at(1);
   else if (t <= now && day.weekly) t = at(7);
   else if (t <= now && day.d) t = at(1);
-  return done(t);
+  const r = done(t);
+  return r && { ...r, tz };
 }
 
 function tidy(s) {
@@ -98,8 +103,16 @@ function tidy(s) {
 export const REMIND = /\bremind (?:me|us|everyone|all|@\w+)\b|\b(?:set|pettu) (?:a )?reminder\b|\breminder (?:set|pettu|petti)\b|\b(?:gurthu|gurtu) ?(?:che(?:y|yy|s)\w*|pettu)\b/i;
 
 const show = (tz, ms) => new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }).format(new Date(ms));
-// Both sides of the group see their own time.
-export const showTime = (ms) => `${show(CENTRAL, ms)} Central / ${show(IST, ms)} IST`;
+// "AEDT" in summer, "AEST" in winter; "EST", "BST" and so on, in the abbreviation people there use.
+export function zoneLabel(tz, ms = Date.now()) {
+  if (tz === CENTRAL) return "Central";
+  if (tz === IST) return "IST";
+  const locale = tz.startsWith("Australia/") ? "en-AU" : tz.startsWith("Europe/") ? "en-GB" : "en-US";
+  const name = new Intl.DateTimeFormat(locale, { timeZone: tz, timeZoneName: "short" }).formatToParts(new Date(ms)).find((p) => p.type === "timeZoneName")?.value;
+  return name || tz.split("/").pop().replace(/_/g, " ");
+}
+// Every side of the group sees its own time: Central and IST, plus any zone members set (AEDT and so on).
+export const showTime = (ms, zones = []) => [...new Set([CENTRAL, IST, ...zones.filter(Boolean)])].map((tz) => `${show(tz, ms)} ${zoneLabel(tz, ms)}`).join(" / ");
 
 export const REMINDERS = {
   async add(db, r) {
@@ -107,6 +120,14 @@ export const REMINDERS = {
     if (results[0].n >= MAX_PENDING) return false;
     await db.prepare("INSERT INTO reminders (chat_id, thread_id, user_id, user_name, text, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)").bind(r.chatId, r.threadId, r.userId, r.userName, r.text, r.at).run();
     return true;
+  },
+  // The time zones members of this chat have set with /timezone.
+  async zones(db, chatId) {
+    try {
+      return ((await db.prepare("SELECT DISTINCT tz FROM people WHERE chat_id = ?1 AND tz IS NOT NULL").bind(chatId).all()).results || []).map((r) => r.tz);
+    } catch {
+      return [];
+    }
   },
   async list(db, chatId) {
     return (await db.prepare("SELECT * FROM reminders WHERE chat_id = ?1 AND sent = 0 ORDER BY at, id LIMIT 20").bind(chatId).all()).results || [];

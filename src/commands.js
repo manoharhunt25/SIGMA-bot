@@ -4,15 +4,16 @@ import { MEMBERS, parseBirthday, formatBirthday, upcoming } from "./members.js";
 import { upcomingFestivals, festivalDate } from "./festivals.js";
 import { PEOPLE } from "./people.js";
 import { tg } from "./telegram.js";
-import { REMINDERS, REMIND, MAX_PENDING, parseWhen, parseZone, showTime } from "./reminders.js";
+import { REMINDERS, REMIND, MAX_PENDING, parseWhen, parseZone, showTime, zoneLabel } from "./reminders.js";
 import { catchUp, CATCHUP } from "./catchup.js";
 import { NOTES, teach, learnChat, MAX_TAUGHT } from "./learn.js";
 import { LOOP } from "./loop.js";
 import { OLD } from "./oldchat.js";
 import { CENTRAL } from "./time.js";
+import { CHIME, BUSY } from "./chime.js";
 import { parseLine, tagMemes, addMemes, countToday, findMeme, removeMeme, listMemes, builtInCount, DAILY_LIMIT } from "./meme-store.js";
 
-const KNOWN = new Set(["nick", "birthday", "birthdays", "festivals", "forgetme", "meme", "unmeme", "memes", "remind", "reminders", "unremind", "timezone", "catchup", "poll", "vibe", "learn", "unlearn", "learnme"]);
+const KNOWN = new Set(["nick", "birthday", "birthdays", "festivals", "forgetme", "meme", "unmeme", "memes", "remind", "reminders", "unremind", "timezone", "catchup", "poll", "vibe", "learn", "unlearn", "learnme", "chime"]);
 const IN_DM = new Set(["remind", "reminders", "unremind", "timezone"]);
 
 // "@bot remind me at 8pm to call" and "@bot em miss ayya?" work without a slash.
@@ -102,13 +103,15 @@ export async function handleCommand(msg, env, { cmd, arg, natural }, displayName
     const text = when.text || (msg.reply_to_message?.text || "").slice(0, 300);
     if (!text) return reply("Time ok, kani em gurthu cheyyali? 😄 Example: /remind 8pm call home");
     const ok = await REMINDERS.add(env.DB, { chatId, threadId, userId: me.id, userName: me.name, text, at: when.at });
-    return reply(ok ? `Done ✅ "${text}"\n⏰ ${showTime(when.at)}\nWrong time? /timezone IST (or CST), or cancel with /reminders` : `Already ${MAX_PENDING} reminders waiting ra 😅 Cancel one first: /reminders`);
+    const zones = [...(await REMINDERS.zones(env.DB, chatId)), when.tz];
+    return reply(ok ? `Done ✅ "${text}"\n⏰ ${showTime(when.at, zones)}\nWrong time? /timezone IST (or CST, AEDT), or cancel with /reminders` : `Already ${MAX_PENDING} reminders waiting ra 😅 Cancel one first: /reminders`);
   }
 
   if (cmd === "reminders") {
     const list = await REMINDERS.list(env.DB, chatId);
     if (!list.length) return reply("No reminders waiting. Add one: /remind 8pm call home ⏰");
-    return reply(`⏰ Waiting:\n${list.map((r, i) => `${i + 1}. ${r.text.slice(0, 80)} (${r.user_name})\n    ${showTime(r.at)}`).join("\n")}\n\nCancel: /unremind 1`);
+    const zones = await REMINDERS.zones(env.DB, chatId);
+    return reply(`⏰ Waiting:\n${list.map((r, i) => `${i + 1}. ${r.text.slice(0, 80)} (${r.user_name})\n    ${showTime(r.at, zones)}`).join("\n")}\n\nCancel: /unremind 1`);
   }
 
   if (cmd === "unremind") {
@@ -121,9 +124,9 @@ export async function handleCommand(msg, env, { cmd, arg, natural }, displayName
 
   if (cmd === "timezone") {
     const tz = parseZone(arg);
-    if (!tz) return reply("Usage: /timezone IST (or CST, EST, PST). Used for your reminders.");
+    if (!tz) return reply("Usage: /timezone IST (or CST, EST, PST, AEDT). Used for your reminders.");
     await PEOPLE.setZone(env.DB, chatId, me, tz);
-    return reply(`Set ✅ Your reminders now use ${tz.replace(/_/g, " ")} time.`);
+    return reply(`Set ✅ Your reminders now use ${tz.replace(/_/g, " ")} time (${zoneLabel(tz)}).`);
   }
 
   if (cmd === "catchup") return reply(await catchUp(env, chatId, threadId, me.name));
@@ -145,11 +148,14 @@ export async function handleCommand(msg, env, { cmd, arg, natural }, displayName
     const [notes, people, { lessons }] = await Promise.all([NOTES.list(env.DB, chatId), PEOPLE.list(env.DB, chatId), LOOP.current(env.DB, chatId)]);
     if (!notes.length && !lessons.length) return reply("Still learning about you all 👀 Keep chatting, check again later.");
     const names = new Map(people.map((p) => [p.user_id, p.display_name]));
+    const people_ = /^people$/i.test(arg.trim()); // /vibe people: every person note
+    const traits = new Set(notes.filter((n) => n.kind === "trait").map((n) => n.user_id)).size;
     const part = (title, kind) => {
-      const l = notes.filter((n) => n.kind === kind).map((n) => `• ${n.kind === "person" ? `${names.get(n.user_id) || "someone"}: ` : ""}${n.text}`);
+      const l = notes.filter((n) => n.kind === kind).map((n) => `• ${n.kind === "person" || n.kind === "trait" ? `${names.get(n.user_id) || "someone"}: ` : ""}${n.text}`);
       return l.length ? `${title}\n${l.join("\n")}\n\n` : "";
     };
-    return reply(`${part("🗣️ How you all talk", "style")}${part("😂 Running jokes", "joke")}${part("🎓 Taught by you", "taught")}${part("👥 People", "person")}${part("🤖 Me", "self")}${lessons.length ? `📈 What works on you all (from your reactions)\n${lessons.map((l) => `• ${l}`).join("\n")}\n\n` : ""}Something wrong? /unlearn <a few words of it> · /forgetme stops me learning about you`.slice(0, 4000));
+    if (people_) return reply(`${part("👥 People", "person")}${part("🎭 How each of you talks", "trait")}`.slice(0, 4000) || "No notes about people yet 👀");
+    return reply(`${part("🗣️ How you all talk", "style")}${part("📖 Your own words", "lingo")}${part("😂 Running jokes", "joke")}${part("🏛️ Group legends", "lore")}${part("🎓 Taught by you", "taught")}${part("👥 People", "person")}${traits ? `🎭 I know how ${traits} of you talk: /vibe people\n\n` : ""}${part("🤖 Me", "self")}${lessons.length ? `📈 What works on you all (from your reactions)\n${lessons.map((l) => `• ${l}`).join("\n")}\n\n` : ""}Something wrong? /unlearn <a few words of it> · /forgetme stops me learning about you`.slice(0, 4000));
   }
 
   if (cmd === "unlearn") {
@@ -191,6 +197,14 @@ export async function handleCommand(msg, env, { cmd, arg, natural }, displayName
     if (!claim?.meta?.changes) return reply("Ippude chadivanu ra 📚 Try again in 5 minutes, or teach me: /learn <fact>");
     const rows = await learnChat(env, chatId, { min: 1 });
     return reply(rows ? "Recent chat chadivanu 📚 See what I know: /vibe" : "Nothing new to learn right now. Teach me: /learn Friday ante mana biryani day");
+  }
+
+  // /chime on|off: joining busy conversations without being tagged.
+  if (cmd === "chime") {
+    const want = /^(on|off)$/i.exec(arg.trim())?.[1]?.toLowerCase();
+    if (!want) return reply(`Chime-in is ${(await CHIME.isOff(env.DB, chatId)) ? "OFF 🤐" : "ON 🗣️"}: when more than ${BUSY} messages come in 10 minutes, I join the conversation on my own (at most once every 10 minutes).\nChange it: /chime off · /chime on`);
+    await CHIME.set(env.DB, chatId, want === "on");
+    return reply(want === "on" ? "Chime-in ON 🗣️ When the chat gets busy, I'm jumping in." : "Chime-in OFF 🤐 I'll only talk when you tag me or reply to me.");
   }
 
   if (cmd === "learnme") {

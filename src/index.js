@@ -27,6 +27,8 @@ import { recordCalls, usageReport } from "./usage.js";
 import { startMeter, count } from "./meter.js";
 import { healthReport, DASHBOARD_HTML, chainModels } from "./health.js";
 import { checkAndAlert, sendAlert } from "./alerts.js";
+import { CHIME, chimeTask, isSkip } from "./chime.js";
+import { refsText } from "./references.js";
 
 const BIRTHDAY_CRON = "30 18 * * *";
 const UPDATES = ["message", "message_reaction"]; // reactions only arrive if the bot is a group admin
@@ -41,6 +43,27 @@ const TEN_MINUTE_JOBS = {
   8: ["old chat clean-up", (env) => OLD.purge(env)],
 };
 const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
+
+// Compares a secret in constant time, so response timing reveals nothing about how much of it matched.
+// Both sides are hashed first, so their lengths don't leak either. Fails closed when no secret is set.
+const ENC = new TextEncoder();
+async function secretOk(given, want) {
+  if (!want || typeof given !== "string" || !given) return false;
+  const [a, b] = await Promise.all([given, want].map((s) => crypto.subtle.digest("SHA-256", ENC.encode(s))));
+  const x = new Uint8Array(a), y = new Uint8Array(b);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+// Dashboard page: no framing (clickjacking), no MIME sniffing, and the URL is never sent to other sites.
+const PAGE_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store",
+  "x-frame-options": "DENY",
+  "content-security-policy": "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+};
 
 export default {
   // Both entry points are metered: Cloudflare usage and messages read, for the dashboard.
@@ -69,7 +92,7 @@ const app = {
 
     // One-time setup: open https://<worker>/setup?key=<WEBHOOK_SECRET> in a browser.
     if (request.method === "GET" && url.pathname === "/setup") {
-      if (url.searchParams.get("key") !== env.WEBHOOK_SECRET) {
+      if (!(await secretOk(url.searchParams.get("key"), env.WEBHOOK_SECRET))) {
         return new Response("Forbidden", { status: 403 });
       }
       const res = await fetch(TG(env.TELEGRAM_BOT_TOKEN, "setWebhook"), {
@@ -94,7 +117,7 @@ const app = {
 
     if (request.method === "POST" && url.pathname === "/webhook") {
       // Only accept calls that really come from Telegram.
-      if (request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) {
+      if (!(await secretOk(request.headers.get("X-Telegram-Bot-Api-Secret-Token"), env.WEBHOOK_SECRET))) {
         return new Response("Forbidden", { status: 403 });
       }
       const update = await request.json().catch(() => null);
@@ -106,12 +129,12 @@ const app = {
 
     // Health dashboard: the page itself holds no data; it asks /api/health with the dashboard key.
     if (request.method === "GET" && url.pathname === "/dashboard") {
-      return new Response(DASHBOARD_HTML, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+      return new Response(DASHBOARD_HTML, { headers: PAGE_HEADERS });
     }
     if (url.pathname === "/api/health" || url.pathname === "/api/alert-test" || url.pathname === "/api/usage" || url.pathname.startsWith("/api/memes") || url.pathname === "/api/lab" || url.pathname === "/api/import") {
       const key = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
       const want = env.DASHBOARD_KEY || env.WEBHOOK_SECRET;
-      if (!want || key !== want) return new Response("Forbidden", { status: 403 });
+      if (!(await secretOk(key, want))) return new Response("Forbidden", { status: 403 });
       if (url.pathname === "/api/alert-test") {
         if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
         if (!env.ALERT_CHAT_ID) return Response.json({ ok: false, error: "ALERT_CHAT_ID is not set" });
@@ -370,6 +393,9 @@ export async function handleUpdate(update, env, received = Date.now()) {
     if (isGroup) {
       await scored; // reads the last message, so before this one is saved
       await Promise.all([seen, MEMORY.save(env.DB, userRow)]);
+      // A busy chat: join in without being asked (at most once every 10 minutes).
+      const busy = await CHIME.due(env.DB, msg.chat.id, threadId);
+      if (busy) return chimeIn(env, msg, threadId, busy, received);
     }
     return;
   }
@@ -449,6 +475,43 @@ export async function handleUpdate(update, env, received = Date.now()) {
   });
 }
 
+// Nobody tagged the bot, but the group is busy: one comment on the conversation, sent as a plain message.
+async function chimeIn(env, msg, threadId, busy, received) {
+  return track(env, "chime", msg, null, received, async (stats) => {
+    const chatId = msg.chat.id;
+    const botName = (env.BOT_USERNAME || "").replace(/^@/, "").toLowerCase();
+    const [history, members, people, added, notes, loop] = await Promise.all([
+      MEMORY.recent(env.DB, chatId, threadId),
+      MEMBERS.list(env.DB, chatId),
+      PEOPLE.list(env.DB, chatId),
+      customMemes(env.DB),
+      NOTES.list(env.DB, chatId),
+      LOOP.current(env.DB, chatId),
+    ]);
+    const lately = history.filter((h) => !h.is_bot).slice(-4).map((h) => h.text).join(" ");
+    const found = await OLD.find(env.DB, chatId, lately, null, botName);
+    const userText = cleanText(msg.text, botName);
+    const persona = buildPersona((env.BOT_USERNAME || "YourBot").replace(/^@/, ""), { seed: lately, name: identityName(env) });
+    const prompt = buildMessages(msg, userText, botName, history, persona, members, added, people, notes, loop.lessons, found, busy);
+    const { mode, text } = await freshReply((m, s) => askLLM(env, m, s), prompt, history, msg, userText, members, stats);
+    if (!text || isSkip(text) || !stats.model) {
+      stats.note = text && stats.model ? "chose to stay quiet" : "no AI answered";
+      return !!stats.model;
+    }
+    stats.note = `chimed in (${busy} msgs in 10 min), ${mode || "no mode"}`;
+    const clean = text.replace(/\*\*(.+?)\*\*|__(.+?)__/g, "$1$2").slice(0, 4000);
+    const sent = await tg(env, "sendMessage", { chat_id: chatId, ...(threadId ? { message_thread_id: threadId } : {}), text: clean });
+    if (!sent?.ok) {
+      stats.note = "telegram: " + String(sent?.description || "send failed").slice(0, 150);
+      return false;
+    }
+    count(env, "replies");
+    await MEMORY.save(env.DB, { chatId, threadId, messageId: sent.result?.message_id ?? 0, userName: BOT_LABEL, isBot: true, replyToName: null, text: clean });
+    await LOOP.saveReply(env.DB, { chatId, messageId: sent.result?.message_id, mode: mode || "banter", askerId: null, asked: "(chimed in on its own)", reply: clean, lessonSet: loop.id });
+    return true;
+  });
+}
+
 // Asks the AI and removes the MODE line. If the reply recycles the bot's recent jokes, asks once more
 // (only then, so normal replies still cost one call).
 export async function freshReply(ask, prompt, history, msg, userText, members = [], stats = {}) {
@@ -517,7 +580,8 @@ export function cleanText(text, botName) {
 }
 
 // Builds the prompt: persona + recent group chat + the message to answer.
-export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName), members = [], addedMemes = [], people = [], notes = [], lessons = [], found = null) {
+// chime: messages in the last 10 minutes when the bot joins in on its own (nobody asked); 0 for a normal reply.
+export function buildMessages(msg, userText, botName, history = [], persona = buildPersona(botName), members = [], addedMemes = [], people = [], notes = [], lessons = [], found = null, chime = 0) {
   const everyone = roster(members, people);
   const realName = displayName(msg.from);
   const nick = everyone.find((p) => p.id === msg.from?.id)?.nick;
@@ -529,7 +593,7 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
   if (whoIsWho) parts.push(whoIsWho);
   // Who is part of this exchange: the sender, whoever they replied to, and anyone they named.
   const involved = [msg.from?.id, msg.reply_to_message?.from?.id, ...mentionedPeople(userText, everyone).map((p) => p.id)];
-  const learned = notesText(notes, everyone, involved);
+  const learned = notesText(notes, everyone, involved, [userText, ...history.slice(-8).map((h) => h.text)].join(" "));
   if (learned) parts.push(learned);
   const memory = memoryText(found, everyone, people);
   if (memory && !found.asks) parts.push(memory);
@@ -563,6 +627,9 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
   }
 
   const picked = pickMemes(userText, [...history.slice(-8).map((h) => h.text), quoted?.text || ""], 3, addedMemes.length ? [...MEMES, ...addedMemes] : MEMES);
+  // Naruto, Fairy Tail, Tollywood...: explain any reference in the message or the chat around it.
+  const refs = refsText([userText, quoted?.text, ...history.slice(-6).reverse().filter((h) => !h.is_bot).map((h) => h.text)]);
+  if (refs) parts.push(refs);
   if (picked.memes.length) {
     parts.push(`MEMES THAT FIT THIS MOMENT (mood: ${picked.moods.slice(0, 3).join(", ")}; optional - usually skip, use one only if it lands perfectly):\n${memesText(picked)}`);
   }
@@ -583,7 +650,7 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
   const old = wornOut(human, `${allowedWords(msg, userText, members)} ${quoted?.text || ""} ${human.slice(-3).join(" ")}`, 10, 3).filter((w) => !worn.includes(w));
   parts.push(`BEFORE YOU REPLY:
 - Pick the MODE from what they mean.${maybeRoast ? " This message has insult words: check who they are aimed at. It's roast_me only if they are aimed at YOU." : ""}
-- Answer THIS message. Use the chat to understand it, not as a list of things to mention.${worn.length ? `
+- ${chime ? "Comment on what they are saying right now. Use the older chat to understand it, not as a list of things to mention." : "Answer THIS message. Use the chat to understand it, not as a list of things to mention."}${worn.length ? `
 - You have overused these lately, so do NOT use them or anything from the same subject (gadgets for a gadget word, and so on): ${worn.join(", ")}.` : ""}${old.length ? `
 - Finished topics, not today's subject. Don't bring them back unless this message is about them: ${old.join(", ")}.` : ""}
 - In MODE support or sad: stay with their news or feelings. No old jokes, no running jokes, no teasing.
@@ -592,7 +659,7 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
   const about = mentioned(userText, everyone);
   if (about) parts.push(about);
   if (memory && found.asks) parts.push(memory); // they asked about the past: right next to the question, or the AI overlooks it
-  parts.push(`NOW REPLY TO ${who}:\n${tidy(userText)}`);
+  parts.push(chime ? chimeTask(chime) : `NOW REPLY TO ${who}:\n${tidy(userText)}`);
   if (lessons.length) parts.push(lessonsText(lessons));
   parts.push(FORMAT);
   return [

@@ -27,7 +27,7 @@ export const MOOD_WORDS = {
   chill: ["chill", "relax", "lite", "small thing", "its ok", "it's ok", "no problem", "koi baat nahi", "parledu", "farak"],
   cricket: ["cricket", "match", "ipl", "rcb", "csk", "srh", "kohli", "dhoni", "wicket", "six", "century", "world cup", "toss", "batting", "bowling"],
   tech: ["code", "coding", "bug", "deploy", "laptop", "wifi", "server", "crash", "app", "phone", "update", "internet", "charging", "battery", "python", "error"],
-  anime: ["anime", "manga", "naruto", "one piece", "luffy", "goku", "dragon ball", "jujutsu", "gojo", "demon slayer", "attack on titan", "eren", "pokemon", "pikachu", "isekai", "otaku", "senpai", "jojo", "death note", "solo leveling", "crunchyroll"],
+  anime: ["anime", "manga", "naruto", "sasuke", "itachi", "kakashi", "hokage", "jutsu", "sharingan", "dattebayo", "akatsuki", "fairy tail", "natsu", "erza", "nakama", "dragon slayer", "one piece", "luffy", "goku", "dragon ball", "jujutsu", "gojo", "demon slayer", "attack on titan", "eren", "pokemon", "pikachu", "isekai", "otaku", "senpai", "jojo", "death note", "solo leveling", "crunchyroll"],
   hollywood: ["hollywood", "marvel", "avengers", "thanos", "batman", "joker", "star wars", "harry potter", "netflix", "series", "season", "episode", "trailer", "dc", "spider-man", "iron man", "disney", "pixar", "sitcom", "imdb"],
   gym: ["gym", "workout", "diet", "weight", "protein", "fitness", "abs", "cardio", "lift", "running", "fat"],
   commit: ["promise", "commit", "pakka", "sure", "definitely", "confirm", "guarantee", "word"],

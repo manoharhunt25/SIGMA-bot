@@ -81,8 +81,9 @@ export async function cloudflareReport(db, now = Date.now()) {
     db.prepare("SELECT * FROM usage_daily WHERE day >= ?1 AND day != 'before'").bind(from).all(),
     db.prepare("SELECT SUM(messages) AS messages, SUM(imported) AS imported, SUM(replies) AS replies, MAX(CASE WHEN day = ?1 THEN messages END) AS before FROM usage_daily").bind("before").all(),
     db.prepare("SELECT MIN(day) AS day FROM usage_daily WHERE day != ?1").bind("before").all(),
-    db.prepare("SELECT value FROM settings WHERE key = ?1").bind("old_count").all(),
+    db.prepare("SELECT key, value FROM settings WHERE key IN (?1, ?2)").bind("old_count", "deep_read").all(),
   ]);
+  const setting = (k) => Number((old.results || []).find((r) => r.key === k)?.value) || 0;
   const rows = Object.fromEntries((recent.results || []).map((r) => [r.day, r]));
   const today = rows[utcDay(now)] || {};
   const latest = Object.values(rows).sort((a, b) => (a.day < b.day ? 1 : -1)).find((r) => r.db_bytes);
@@ -107,7 +108,8 @@ export async function cloudflareReport(db, now = Date.now()) {
       imported: t.imported || 0,
       total: (t.messages || 0) + (t.imported || 0),
       replies: t.replies || 0,
-      searchable: Number(old.results?.[0]?.value) || 0, // old messages the bot can look up
+      searchable: setting("old_count"), // old messages the bot can look up
+      deepRead: setting("deep_read"), // old messages read for its personality (tools/deep-read.mjs)
       daily: Array.from({ length: 14 }, (_, i) => utcDay(now - (13 - i) * DAY)).map((day) => ({ day, n: rows[day] ? rows[day].messages : null })),
     },
   };
