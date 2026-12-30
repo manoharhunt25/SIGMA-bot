@@ -29,6 +29,8 @@ import { healthReport, DASHBOARD_HTML, chainModels } from "./health.js";
 import { checkAndAlert, sendAlert } from "./alerts.js";
 import { CHIME, chimeTask, isSkip } from "./chime.js";
 import { refsText } from "./references.js";
+import { humanize, bursts, typingPause, quickReaction, isLaugh, timeNote, claim } from "./human.js";
+import { followUps } from "./followups.js";
 
 const BIRTHDAY_CRON = "30 18 * * *";
 const UPDATES = ["message", "message_reaction"]; // reactions only arrive if the bot is a group admin
@@ -40,6 +42,7 @@ const TEN_MINUTE_JOBS = {
   3: ["learning", (env) => learnAll(env)],
   5: ["review", (env) => reviewAll(env)],
   7: ["people backfill", (env) => PEOPLE.backfill(env)],
+  1: ["follow-ups", (env) => followUps(env)],
   8: ["old chat clean-up", (env) => OLD.purge(env)],
 };
 const TG = (token, method) => `https://api.telegram.org/bot${token}/${method}`;
@@ -393,6 +396,9 @@ export async function handleUpdate(update, env, received = Date.now()) {
     if (isGroup) {
       await scored; // reads the last message, so before this one is saved
       await Promise.all([seen, MEMORY.save(env.DB, userRow)]);
+      // Someone laughed at a friend's message: laugh along with a reaction now and then, like a person would.
+      const joke = msg.reply_to_message;
+      if (isLaugh(msg.text) && joke?.message_id && joke.from && !joke.from.is_bot && joke.from.id !== msg.from.id) await laughAlong(env, msg.chat.id, joke.message_id);
       // A busy chat: join in without being asked (at most once every 10 minutes).
       const busy = await CHIME.due(env.DB, msg.chat.id, threadId);
       if (busy) return chimeIn(env, msg, threadId, busy, received);
@@ -408,6 +414,18 @@ export async function handleUpdate(update, env, received = Date.now()) {
       const r = await handleCommand(msg, env, natural, displayName);
       await Promise.all([seen, isGroup ? MEMORY.save(env.DB, userRow) : null]);
       return r?.ok !== false;
+    });
+  }
+
+  // Just laughing at the bot, thanking it or "ok": an emoji reaction instead of words (no AI call).
+  const emoji = isGroup ? quickReaction(cleanText(msg.text, botName)) : null;
+  if (emoji) {
+    return track(env, "reaction", msg, deliveryMs, received, async (stats) => {
+      await scored;
+      const r = await react(env, msg.chat.id, msg.message_id, emoji);
+      stats.note = r?.ok ? `reacted ${emoji}` : "reaction failed: " + String(r?.description || "").slice(0, 120);
+      await Promise.all([seen, MEMORY.save(env.DB, userRow)]);
+      return !!r?.ok;
     });
   }
 
@@ -444,14 +462,12 @@ export async function handleUpdate(update, env, received = Date.now()) {
       return false;
     }
 
-    const sent = await tg(env, "sendMessage", {
-      chat_id: msg.chat.id,
-      // Keep the reply in the same topic when the group uses topics.
-      ...(msg.is_topic_message ? { message_thread_id: msg.message_thread_id } : {}),
-      // Telegram shows markdown literally: drop **bold** / __underline__ markers the model sometimes adds.
-      text: replyText.replace(/\*\*(.+?)\*\*|__(.+?)__/g, "$1$2").slice(0, 4000),
-      reply_parameters: { message_id: msg.message_id, allow_sending_without_reply: true },
-    });
+    // Telegram shows markdown literally: drop **bold** / __underline__ markers the model sometimes adds.
+    const parts = bursts(humanize(replyText.replace(/\*\*(.+?)\*\*|__(.+?)__/g, "$1$2")));
+    // Quote their message only when others have posted since, like people do; otherwise just answer.
+    const quote = isGroup ? await postedSince(env.DB, msg.chat.id, msg.message_id) : false;
+    const sent = await sendBurst(env, msg.chat.id, threadId, parts, quote ? msg.message_id : null);
+    const sentText = parts.join("\n");
     if (isGroup && sent?.ok) count(env, "replies");
     if (!sent?.ok) stats.note = "telegram: " + String(sent?.description || "send failed").slice(0, 150);
 
@@ -464,12 +480,12 @@ export async function handleUpdate(update, env, received = Date.now()) {
         userName: BOT_LABEL,
         isBot: true,
         replyToName: displayName(msg.from),
-        text: replyText,
+        text: sentText,
       });
     }
     if (isGroup && env.DB && sent?.ok && stats.model) {
       const quiet = people.some((p) => p.user_id === msg.from.id && p.no_learn);
-      await LOOP.saveReply(env.DB, { chatId: msg.chat.id, messageId: sent.result?.message_id, mode, askerId: msg.from.id, asked: quiet ? "" : userText, reply: replyText, lessonSet: loop.id });
+      await LOOP.saveReply(env.DB, { chatId: msg.chat.id, messageId: sent.result?.message_id, mode, askerId: msg.from.id, asked: quiet ? "" : userText, reply: sentText, lessonSet: loop.id });
     }
     return !!sent?.ok;
   });
@@ -499,8 +515,9 @@ async function chimeIn(env, msg, threadId, busy, received) {
       return !!stats.model;
     }
     stats.note = `chimed in (${busy} msgs in 10 min), ${mode || "no mode"}`;
-    const clean = text.replace(/\*\*(.+?)\*\*|__(.+?)__/g, "$1$2").slice(0, 4000);
-    const sent = await tg(env, "sendMessage", { chat_id: chatId, ...(threadId ? { message_thread_id: threadId } : {}), text: clean });
+    const parts = bursts(humanize(text.replace(/\*\*(.+?)\*\*|__(.+?)__/g, "$1$2")));
+    const clean = parts.join("\n");
+    const sent = await sendBurst(env, chatId, threadId, parts);
     if (!sent?.ok) {
       stats.note = "telegram: " + String(sent?.description || "send failed").slice(0, 150);
       return false;
@@ -510,6 +527,38 @@ async function chimeIn(env, msg, threadId, busy, received) {
     await LOOP.saveReply(env.DB, { chatId, messageId: sent.result?.message_id, mode: mode || "banter", askerId: null, asked: "(chimed in on its own)", reply: clean, lessonSet: loop.id });
     return true;
   });
+}
+
+// Sends a reply as 1-3 quick messages, "typing…" and a short pause between them. Returns the first send.
+async function sendBurst(env, chatId, threadId, parts, replyTo = null) {
+  const where = { chat_id: chatId, ...(threadId ? { message_thread_id: threadId } : {}) };
+  let first = null;
+  for (const [i, text] of parts.entries()) {
+    if (i) {
+      await tg(env, "sendChatAction", { ...where, action: "typing" }).catch(() => {});
+      await new Promise((ok) => setTimeout(ok, typingPause(text, Number(env.TYPING_PACE ?? 1))));
+    }
+    const quote = i === 0 && replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
+    const sent = await tg(env, "sendMessage", { ...where, text: text.slice(0, 4000), ...quote });
+    if (i === 0) first = sent;
+    if (!sent?.ok) break;
+  }
+  return first;
+}
+
+// Did anyone else post after this message (so a plain answer would be unclear)?
+async function postedSince(db, chatId, messageId) {
+  if (!db) return true;
+  const r = await db.prepare("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ?1 AND message_id > ?2 AND is_bot = 0").bind(chatId, messageId).all().catch(() => null);
+  return (r?.results?.[0]?.n ?? 1) > 0;
+}
+
+const react = (env, chatId, messageId, emoji) => tg(env, "setMessageReaction", { chat_id: chatId, message_id: messageId, reaction: [{ type: "emoji", emoji }] }).catch(() => null);
+
+// A 🤣 on the message the group is laughing at: at most once every 20 minutes, and only half the time.
+async function laughAlong(env, chatId, messageId) {
+  if (!env.DB || messageId % 2) return;
+  if (await claim(env.DB, `laughed:${chatId}`, 20 * 60000)) await react(env, chatId, messageId, "🤣");
 }
 
 // Asks the AI and removes the MODE line. If the reply recycles the bot's recent jokes, asks once more
@@ -598,6 +647,7 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
   const memory = memoryText(found, everyone, people);
   if (memory && !found.asks) parts.push(memory);
   parts.push(`YOUR MOOD TODAY: ${moodToday()} (a light flavour, never over the MODE).`);
+  parts.push(timeNote());
   const today = istToday();
   const bdays = members.filter((p) => p.bday_day === today.day && p.bday_month === today.month);
   if (bdays.length) {
@@ -655,6 +705,8 @@ export function buildMessages(msg, userText, botName, history = [], persona = bu
 - Finished topics, not today's subject. Don't bring them back unless this message is about them: ${old.join(", ")}.` : ""}
 - In MODE support or sad: stay with their news or feelings. No old jokes, no running jokes, no teasing.
 - Never invent facts (times, plans, what someone said). If the chat doesn't say, say so with a joke.
+- Short, like their texts: usually ONE line. Two thoughts? Two lines (each line is sent as its own message).
+- Don't know it? Say so like a friend ("no idea ra") instead of guessing.
 - Don't open with their name. Skip 💀.`);
   const about = mentioned(userText, everyone);
   if (about) parts.push(about);

@@ -26,7 +26,7 @@ Careful with these:
 
 export const FORMAT = `ANSWER FORMAT (the MODE line is removed before sending):
 MODE: ${MODES.join(" | ")}
-<your reply>`;
+<your reply: like a text from a friend, usually ONE line under 12 words. A setup and a punchline? Two short lines. Three lines only to answer a real question.>`;
 
 const TAG = new RegExp(`^[\\s*\\[(]*MODE\\b[\\s*:=-]*(${MODES.join("|")})\\b[ \\t*\\])|:.-]*`, "i");
 

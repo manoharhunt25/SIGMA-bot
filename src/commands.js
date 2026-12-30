@@ -1,5 +1,6 @@
 // /nick, /birthday, /birthdays, /forgetme, /meme, /unmeme, /memes. Members set their own details; a group admin can
 // set them for someone else by replying to that person's message with the command.
+import { PLANS } from "./followups.js";
 import { MEMBERS, parseBirthday, formatBirthday, upcoming } from "./members.js";
 import { upcomingFestivals, festivalDate } from "./festivals.js";
 import { PEOPLE } from "./people.js";
@@ -219,7 +220,7 @@ export async function handleCommand(msg, env, { cmd, arg, natural }, displayName
   if (cmd === "forgetme") {
     const nick = (await MEMBERS.list(env.DB, chatId)).find((m) => m.user_id === me.id)?.nickname;
     const gone = await MEMBERS.forget(env.DB, chatId, me.id);
-    await Promise.all([PEOPLE.forget(env.DB, chatId, me), NOTES.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick]), LOOP.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick]), OLD.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick])]);
+    await Promise.all([PEOPLE.forget(env.DB, chatId, me), NOTES.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick]), LOOP.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick]), OLD.forget(env.DB, chatId, me.id, [me.name, msg.from.username, nick]), PLANS.forget(env.DB, chatId, me.id)]);
     return reply(`Deleted ✅ ${gone ? "Nee nickname, birthday, notes, messages anni marchipoyanu." : "Nee messages, notes anni marchipoyanu."} I won't learn about you anymore (/learnme to undo).`);
   }
 

@@ -30,7 +30,7 @@ function testDB() {
   };
 }
 
-const env = { BOT_USERNAME: "funny_bot", TELEGRAM_BOT_TOKEN: "TEST", GROQ_API_KEY: "TEST", WEBHOOK_SECRET: "s3cret", DB: testDB() };
+const env = { BOT_USERNAME: "funny_bot", TYPING_PACE: "0", TELEGRAM_BOT_TOKEN: "TEST", GROQ_API_KEY: "TEST", WEBHOOK_SECRET: "s3cret", DB: testDB() };
 
 let calls = [];
 let geminiStatus = 200; // what the fake Gemini returns
@@ -496,7 +496,7 @@ env.ALERT_CHAT_ID = savedAlert;
   const kiran = { id: 6, first_name: "Kiran", username: "kiran99" };
   const botUser = { id: 99, is_bot: true, first_name: "Fancy Name", username: "funny_bot" };
   globalThis.AI_TEXT = "MODE: support\nPlug pettina server laaga vibrate avuthunna";
-  await send(mk("super ra", { chat: chat3, from: kiran, reply_to_message: { text: "old", from: botUser } }));
+  await send(mk("nuvvu super ra", { chat: chat3, from: kiran, reply_to_message: { text: "old", from: botUser } }));
   assert.equal(calls.at(-1).body.text, "Plug pettina server laaga vibrate avuthunna");
   assert.equal(env.DB.events()[0].note, "support");
   const saved = env.DB.rows.filter((r) => r.chat_id === -300);
@@ -1045,5 +1045,71 @@ env.ALERT_CHAT_ID = savedAlert;
   assert.equal(stretches(Array.from({ length: 7001 }, () => ({}))).length, 3);
   assert.match(chatStats(all.messages).words, /goa 1/);
   console.log("deep read ok");
+}
+
+// 35. Sounding like a person: short bursts, reactions, no AI giveaways, time of day, follow-ups.
+{
+  const { humanize, bursts, quickReaction, timeNote } = await import("../src/human.js");
+  assert.equal(humanize("Haha, nuvvu genius ra — full mass."), "nuvvu genius ra, full mass");
+  assert.equal(humanize("As an AI I can't eat. Biryani is life 😂😂🔥🎉🤡"), "Biryani is life 😂😂🔥", "AI line dropped, two kinds of emoji kept");
+  assert.equal(humanize("Ravi will come late. What do you think?"), "Ravi will come late");
+  assert.equal(humanize("..."), "...", "never empties a reply");
+  assert.deepEqual(bursts("one\ntwo\nthree\nfour"), ["one", "two", "three four"]);
+  assert.equal(bursts("a".repeat(80) + ". " + "b".repeat(80) + ".").length, 2, "a long line with two sentences is split");
+  assert.deepEqual(["😂😂", "hahaha", "k", "thanks ra", "ok bro", "nuvvu super ra", "what time?"].map(quickReaction), ["🤣", "🤣", "🗿", "❤", "👍", null, null]);
+  assert.match(timeNote(Date.parse("2026-12-30T19:00:00Z")), /Thursday 12:30 am IST .*late night/);
+
+  const chat = { id: -950, type: "supergroup" };
+  const ana = { id: 31, first_name: "Ana" }, ben = { id: 32, first_name: "Ben" };
+  const botUser = { id: 99, is_bot: true, first_name: "Funny", username: "funny_bot" };
+  const sends = () => calls.filter((c) => c.url.endsWith("sendMessage")).map((c) => c.body);
+
+  // A reply in two lines -> two messages; the latest message gets no quote.
+  globalThis.AI_TEXT = "MODE: banter\nArey mawa — idi next level.\nPakka plan cheddam";
+  await send(mention("@funny_bot plan enti", { chat, from: ana }));
+  assert.deepEqual(sends().map((b) => b.text), ["Arey mawa, idi next level", "Pakka plan cheddam"]);
+  assert.equal(sends()[0].reply_parameters, undefined, "no quote when nobody posted after");
+  const saved = env.DB.q("SELECT text FROM messages WHERE chat_id = -950 AND is_bot = 1");
+  assert.equal(saved.at(-1).text, "Arey mawa, idi next level\nPakka plan cheddam", "remembered as one reply");
+
+  // Laughing at the bot: a reaction, no AI call, no message.
+  await send(mk("😂😂", { chat, from: ben, reply_to_message: { message_id: 5, text: "x", from: botUser } }));
+  const r = calls.find((c) => c.url.endsWith("setMessageReaction"));
+  assert.deepEqual(r.body.reaction, [{ type: "emoji", emoji: "🤣" }]);
+  assert.ok(!calls.some((c) => c.url.includes("groq") || c.url.includes("generativelanguage")) && !sends().length);
+  assert.equal(env.DB.events()[0].kind, "reaction");
+
+  // Laughing at a friend's joke: the bot laughs along (even message ids only), at most once every 20 minutes.
+  await send(mk("hahaha", { chat, from: ben, reply_to_message: { message_id: 400, text: "joke", from: ana } }));
+  assert.equal(calls.find((c) => c.url.endsWith("setMessageReaction"))?.body.message_id, 400);
+  await send(mk("lol", { chat, from: ana, reply_to_message: { message_id: 402, text: "joke 2", from: ben } }));
+  assert.ok(!calls.some((c) => c.url.endsWith("setMessageReaction")), "not again so soon");
+
+  // Someone posted while the bot was thinking: the reply quotes the message it answers.
+  globalThis.AI_TEXT = "MODE: question\nSaturday 7 ki";
+  const ask = mention("@funny_bot match eppudu", { chat, from: ana });
+  env.DB.raw(`INSERT INTO messages (chat_id, message_id, user_name, is_bot, text, ts) VALUES (-950, ${ask.message_id + 1}, 'Ben', 0, 'nenu kuda', ${Date.now()})`);
+  await send(ask);
+  assert.equal(sends()[0].reply_parameters?.message_id, ask.message_id);
+  globalThis.AI_TEXT = undefined;
+
+  // Follow-ups: the learning run finds a plan; a day after it, in the India evening, the bot asks how it went.
+  const { learnChat, istDay } = await import("../src/learn.js");
+  const { followUps } = await import("../src/followups.js");
+  const tomorrow = istDay(Date.now() + 86400e3);
+  globalThis.AI_TEXT = JSON.stringify({ style: ["Short texts"], plans: [{ who: "Ana", what: "job interview", when: tomorrow }, { who: "Ben", what: "doctor visit for cancer test", when: tomorrow }, { who: "Nobody", what: "trip", when: tomorrow }, { who: "Ben", what: "old trip", when: "2020-01-01" }] });
+  await learnChat(env, -950, { force: true });
+  const plans = env.DB.q("SELECT user_id, what, due FROM plans WHERE chat_id = -950").map((p) => ({ ...p }));
+  assert.deepEqual(plans, [{ user_id: 31, what: "job interview", due: tomorrow }], "private, unknown and past plans are dropped");
+  const evening = Date.parse(tomorrow + "T15:00:00Z") + 86400e3; // the next day, 20:30 IST
+  assert.equal(await followUps(env, evening - 6 * 3600e3), 0, "not in the afternoon");
+  globalThis.AI_TEXT = "Ana, interview ela jarigindi? 👀";
+  assert.equal(await followUps(env, evening), 1);
+  const f = calls.at(-1).body;
+  assert.equal(f.parse_mode, "HTML");
+  assert.match(f.text, /^<a href="tg:\/\/user\?id=31">Ana<\/a>, interview ela jarigindi\? 👀$/);
+  assert.equal(await followUps(env, evening + 600000), 0, "asked once");
+  globalThis.AI_TEXT = undefined;
+  console.log("sounding human ok");
 }
 console.log("All tests passed ✅");
